@@ -1,0 +1,14 @@
+format = 1
+description = "Types hi, then Enter"
+
+[[steps]]
+action = "tap"
+keys = ["KeyH"]
+
+[[steps]]
+action = "tap"
+keys = ["KeyI"]
+
+[[steps]]
+action = "tap"
+keys = ["Enter"]

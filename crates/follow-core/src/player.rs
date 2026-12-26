@@ -38,20 +38,41 @@ pub trait Clock {
     fn now_us(&self) -> u64;
     /// Returns at or as soon as possible after `target_us`.
     fn sleep_until(&self, target_us: u64);
+    /// Waits until about `target_us`, for when nothing happens then, so it
+    /// needn't be exact.
+    fn doze_until(&self, target_us: u64) {
+        self.sleep_until(target_us);
+    }
 }
 
-/// Sleeps until just before the target, then spins for the last stretch.
+/// Sleeps until just before the target, then spins for the last stretch, which
+/// is only as long as this system's sleeps have been running late.
 pub struct RealClock {
     start: Instant,
+    spin_us: AtomicU64,
 }
 
 impl RealClock {
-    const SPIN_US: u64 = 1_500;
+    const MOST_SPIN_US: u64 = 1_500;
+    /// Windows sleeps vary more from one to the next: under Wine, a 250 µs spare
+    /// left 1 in 100 events at 8 ms apart a quarter of a millisecond late, and
+    /// 1 ms fixed that for about 3% of a core.
+    const SPARE_US: u64 = if cfg!(windows) { 1_000 } else { 90 };
+    /// How slowly it forgets a late sleep, as they come in bursts.
+    const FORGET: u64 = 64;
 
     pub fn new() -> Self {
         RealClock {
             start: Instant::now(),
+            spin_us: AtomicU64::new(Self::MOST_SPIN_US / 4),
         }
+    }
+
+    fn learn(&self, late_us: u64) {
+        let was = self.spin_us.load(Ordering::Relaxed);
+        let wanted = (late_us + Self::SPARE_US).min(Self::MOST_SPIN_US);
+        let spin = wanted.max(was - was.div_ceil(Self::FORGET));
+        self.spin_us.store(spin, Ordering::Relaxed);
     }
 }
 
@@ -68,12 +89,20 @@ impl Clock for RealClock {
 
     fn sleep_until(&self, target_us: u64) {
         let now = self.now_us();
-        if target_us > now + Self::SPIN_US {
-            std::thread::sleep(Duration::from_micros(target_us - now - Self::SPIN_US));
+        let spin = self.spin_us.load(Ordering::Relaxed);
+        if target_us > now + spin {
+            let asked = target_us - now - spin;
+            std::thread::sleep(Duration::from_micros(asked));
+            self.learn((self.now_us() - now).saturating_sub(asked));
         }
         while self.now_us() < target_us {
             std::hint::spin_loop();
         }
+    }
+
+    fn doze_until(&self, target_us: u64) {
+        let left = target_us.saturating_sub(self.now_us());
+        std::thread::sleep(Duration::from_micros(left));
     }
 }
 
@@ -128,6 +157,8 @@ pub enum StopSignal {
 pub struct Controls {
     stop: AtomicU8,
     paused: AtomicBool,
+    /// Nothing is sent after this, on the `mono_us` clock. 0 is no limit.
+    allowed_until: AtomicU64,
     loops: AtomicU64,
     reverse_x: AtomicI64,
     reverse_y: AtomicI64,
@@ -158,6 +189,17 @@ impl Controls {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Allows sending until then, on the `mono_us` clock. Renewed each time the
+    /// screen is seen unlocked, so that no answer means no input.
+    pub fn allow_until(&self, at_us: u64) {
+        self.allowed_until.store(at_us, Ordering::SeqCst);
+    }
+
+    fn must_hold(&self) -> bool {
+        let until = self.allowed_until.load(Ordering::SeqCst);
+        until != 0 && crate::event::mono_us() > until
     }
 
     /// Asks the player to undo this much mouse motion when it next resumes.
@@ -205,7 +247,9 @@ impl std::fmt::Display for StopReason {
             StopReason::Signal(StopSignal::Panic) => f.write_str("panic stop"),
             StopReason::Signal(StopSignal::UserInput) => f.write_str("aborted by user input"),
             StopReason::Signal(StopSignal::Interrupted) => f.write_str("interrupted"),
-            StopReason::Signal(StopSignal::ScreenLocked) => f.write_str("screen locked"),
+            StopReason::Signal(StopSignal::ScreenLocked) => {
+                f.write_str("screen locked, or that couldn't be checked")
+            }
             StopReason::Failed(e) => write!(f, "failed: {e}"),
         }
     }
@@ -287,8 +331,11 @@ struct Guard<'a, I: Injector + ?Sized> {
 impl<I: Injector + ?Sized> Guard<'_, I> {
     fn send(&mut self, event: &InputEvent) -> Result<()> {
         self.inner.inject(event)?;
-        if matches!(event, InputEvent::MoveAbs { .. }) {
-            self.last_abs = Some(*event);
+        match event {
+            InputEvent::MoveAbs { .. } => self.last_abs = Some(*event),
+            // Moved on from there, so going back means undoing the user's motion.
+            InputEvent::MoveRel { .. } => self.last_abs = None,
+            _ => {}
         }
         let change = match *event {
             InputEvent::Key { key, down } => Some((Held::Key(key), down)),
@@ -324,6 +371,9 @@ impl<I: Injector + ?Sized> Drop for Guard<'_, I> {
 
 /// Longest stretch between checks of the stop flag while waiting.
 const CHECK_INTERVAL_US: u64 = 5_000;
+/// How close to an event waiting turns exact. Exact waiting costs CPU, so the
+/// rest just sleeps.
+const EXACT_WITHIN_US: u64 = 2_000;
 /// Small enough to stay under the speed at which Windows and Wine multiply
 /// relative moves (6 counts by default), or the way back would overshoot.
 const REVERSE_STEP: i64 = 4;
@@ -355,7 +405,7 @@ impl<C: Clock> Run<'_, C> {
             if let Some(signal) = self.controls.stop_signal() {
                 return Err(StopReason::Signal(signal));
             }
-            if self.controls.is_paused() {
+            if self.controls.is_paused() || self.controls.must_hold() {
                 self.pause(guard)?;
                 continue;
             }
@@ -373,24 +423,30 @@ impl<C: Clock> Run<'_, C> {
             if now >= target {
                 return Ok(());
             }
-            let step = (target - now).min(CHECK_INTERVAL_US);
-            self.clock.sleep_until(self.clock.now_us() + step);
+            let left = target - now;
+            if left > CHECK_INTERVAL_US + EXACT_WITHIN_US {
+                self.clock
+                    .doze_until(self.clock.now_us() + CHECK_INTERVAL_US);
+            } else {
+                self.clock.sleep_until(self.clock.now_us() + left);
+            }
         }
     }
 
-    /// Lets go of everything while paused, and presses it again on resume.
+    /// Lets go of everything while paused, or while the screen isn't known to be
+    /// unlocked, and presses it again on resume.
     fn pause<I: Injector + ?Sized>(&mut self, guard: &mut Guard<'_, I>) -> Result<(), StopReason> {
         let began = self.clock.now_us();
         let held = guard.held.clone();
         guard
             .release_all()
             .map_err(|e| StopReason::Failed(e.to_string()))?;
-        while self.controls.is_paused() {
+        while self.controls.is_paused() || self.controls.must_hold() {
             if let Some(signal) = self.controls.stop_signal() {
                 return Err(StopReason::Signal(signal));
             }
             self.clock
-                .sleep_until(self.clock.now_us() + CHECK_INTERVAL_US);
+                .doze_until(self.clock.now_us() + CHECK_INTERVAL_US);
         }
         if let Some(signal) = self.controls.stop_signal() {
             return Err(StopReason::Signal(signal));
@@ -425,7 +481,7 @@ impl<C: Clock> Run<'_, C> {
         let steps = (dx.abs().max(dy.abs()) / REVERSE_STEP + 1).max(1);
         let (mut sent_x, mut sent_y) = (0, 0);
         for i in 1..=steps {
-            if self.controls.stop_signal().is_some() {
+            if self.controls.stop_signal().is_some() || self.controls.must_hold() {
                 break;
             }
             let (x, y) = (dx * i / steps, dy * i / steps);
@@ -434,8 +490,9 @@ impl<C: Clock> Run<'_, C> {
                 dy: (y - sent_y) as i32,
             })?;
             (sent_x, sent_y) = (x, y);
+            // Only a gap between steps, so it needn't be exact.
             self.clock
-                .sleep_until(self.clock.now_us() + REVERSE_INTERVAL_US);
+                .doze_until(self.clock.now_us() + REVERSE_INTERVAL_US);
         }
         Ok(())
     }
@@ -1112,11 +1169,13 @@ mod tests {
         log: Vec<InputEvent>,
         controls: &'a Controls,
         reversal: (i64, i64),
+        /// Pauses after this many events.
+        after: usize,
     }
     impl Injector for ReverseHarness<'_> {
         fn inject(&mut self, e: &InputEvent) -> Result<()> {
             self.log.push(*e);
-            if self.log.len() == 1 {
+            if self.log.len() == self.after.max(1) {
                 self.controls.set_paused(true);
                 self.controls
                     .request_reversal(self.reversal.0, self.reversal.1);
@@ -1159,6 +1218,7 @@ mod tests {
             log: vec![],
             controls: &controls,
             reversal: (-1003, 477),
+            after: 1,
         };
         let r = rec(vec![(0, key("KeyW", true)), (1000, key("KeyW", false))]);
         play(&r, &plan(Repeat::Count(1)), &mut inj, &clock, &controls).unwrap();
@@ -1198,6 +1258,7 @@ mod tests {
             log: vec![],
             controls: &controls,
             reversal: (500, 500),
+            after: 1,
         };
         let at = InputEvent::MoveAbs { x: 10, y: 20 };
         let r = rec(vec![(0, at), (1000, key("KeyA", true))]);
@@ -1205,6 +1266,40 @@ mod tests {
         p.mouse = MouseMode::Absolute;
         play(&r, &p, &mut inj, &clock, &controls).unwrap();
         assert_eq!(inj.log[1], at, "goes back rather than applying the motion");
+    }
+
+    #[test]
+    fn reversal_after_relative_motion_undoes_the_users_not_jumps_back() {
+        let controls = Controls::default();
+        let clock = ResumeClock {
+            inner: VirtualClock::default(),
+            controls: &controls,
+        };
+        let mut inj = ReverseHarness {
+            log: vec![],
+            controls: &controls,
+            reversal: (40, -12),
+            after: 2,
+        };
+        let at = InputEvent::MoveAbs { x: 10, y: 20 };
+        let r = rec(vec![
+            (0, at),
+            (10, InputEvent::MoveRel { dx: 30, dy: 0 }),
+            (1000, key("KeyA", true)),
+        ]);
+        let mut p = plan(Repeat::Count(1));
+        p.mouse_resolved = true;
+        play(&r, &p, &mut inj, &clock, &controls).unwrap();
+        assert!(
+            !inj.log[2..].contains(&at),
+            "a jump back to {at:?} would lose the 30 counts after it: {:?}",
+            inj.log
+        );
+        let moved = inj.log[2..].iter().fold((0, 0), |(x, y), e| match *e {
+            InputEvent::MoveRel { dx, dy } => (x + dx, y + dy),
+            _ => (x, y),
+        });
+        assert_eq!(moved, (40, -12));
     }
 
     #[test]

@@ -1,0 +1,20 @@
+format = 1
+description = "Ctrl+T, then Ctrl+W. This closes whatever has focus, so mind what does"
+
+[[steps]]
+action = "tap"
+keys = ["ControlLeft", "KeyT"]
+hold = "50ms"
+
+[[steps]]
+action = "wait"
+duration = "500ms"
+
+[[steps]]
+action = "tap"
+keys = ["ControlLeft", "KeyW"]
+hold = "50ms"
+
+[[steps]]
+action = "wait"
+duration = "500ms"

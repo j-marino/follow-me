@@ -2,6 +2,7 @@
 name = "follow-gui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "follow-me-gui"
@@ -17,3 +18,7 @@ ab_glyph = "0.2"
 epaint_default_fonts = "0.33"
 rfd = "0.15"
 tiny-skia = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# For the event loop under Wine. The one eframe uses.
+winit = { version = "0.30", default-features = false }

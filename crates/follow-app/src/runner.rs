@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use follow_backend::LockState;
-use follow_core::event::InputEvent;
+use follow_core::event::{mono_us, InputEvent};
 use follow_core::hotkey::{ActivityDetector, HotkeyAction, Hotkeys, InputPause};
 use follow_core::player::{
     play, Controls, Injector, PlayPlan, RealClock, RunReport, StopReason, StopSignal,
@@ -11,11 +11,80 @@ use follow_core::player::{
 use follow_core::preset::{OnUserInput, Resume};
 use follow_core::recording::Recording;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const LOCK_POLL: Duration = Duration::from_secs(2);
+/// How often the lock is checked while something runs or records. This is how
+/// long input can reach a lock screen for.
+pub(crate) const LOCK_POLL: Duration = Duration::from_millis(20);
+/// Where the lock can't be read, there's no point asking that often.
+pub(crate) const UNKNOWN_POLL: Duration = Duration::from_millis(500);
+/// How long one "unlocked" answer allows input for. Longer than a poll, so a
+/// busy computer doesn't let go of held keys.
+const ANSWER_LASTS_US: u64 = 250_000;
+/// How long a readable lock can go unreadable before the run stops.
+const LOST_US: u64 = 2_000_000;
+
+fn kind_of(event: &InputEvent) -> &'static str {
+    match event {
+        InputEvent::Key { .. } => "a key",
+        InputEvent::Button { .. } => "a mouse button",
+        InputEvent::Wheel { .. } => "scrolling",
+        InputEvent::MoveRel { .. } | InputEvent::MoveAbs { .. } => "mouse movement",
+    }
+}
+
+fn not_started(signal: StopSignal) -> RunReport {
+    RunReport {
+        reason: StopReason::Signal(signal),
+        loops_completed: 0,
+        events_sent: 0,
+        elapsed_us: 0,
+        final_lag_us: 0,
+        max_lag_us: 0,
+    }
+}
+
+/// Stops a run when the screen locks, and keeps renewing its permission to send
+/// while it's unlocked. On its own thread, as asking can hang.
+fn watch_lock(
+    controls: &Controls,
+    finished: &AtomicBool,
+    strict: bool,
+    lock_state: &impl Fn() -> LockState,
+    answered: &Sender<()>,
+) {
+    let mut last_unlocked = None;
+    while !finished.load(Ordering::SeqCst) {
+        // When it was asked, as the answer is no newer than that.
+        let asked = mono_us();
+        let state = lock_state();
+        let stop = match state {
+            LockState::Unlocked => {
+                last_unlocked = Some(asked);
+                controls.allow_until(asked + ANSWER_LASTS_US);
+                false
+            }
+            LockState::Locked => true,
+            LockState::Unknown => {
+                strict || last_unlocked.is_some_and(|at| mono_us().saturating_sub(at) > LOST_US)
+            }
+        };
+        if stop {
+            controls.stop(StopSignal::ScreenLocked);
+        }
+        let _ = answered.send(());
+        if stop {
+            return;
+        }
+        thread::sleep(match last_unlocked {
+            Some(_) => LOCK_POLL,
+            None => UNKNOWN_POLL,
+        });
+    }
+}
 
 pub struct RunRequest {
     pub recording: Recording,
@@ -66,19 +135,11 @@ impl RunHandle {
         let armed = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
 
+        let (answered, first_answer) = mpsc::channel();
         {
             let (controls, finished, strict) =
                 (controls.clone(), finished.clone(), request.strict_lock);
-            thread::spawn(move || {
-                while !finished.load(Ordering::SeqCst) {
-                    let state = lock_state();
-                    if state == LockState::Locked || (strict && state == LockState::Unknown) {
-                        controls.stop(StopSignal::ScreenLocked);
-                        return;
-                    }
-                    thread::sleep(LOCK_POLL);
-                }
-            });
+            thread::spawn(move || watch_lock(&controls, &finished, strict, &lock_state, &answered));
         }
 
         let countdown = Arc::new(AtomicU64::new(request.start_delay_secs));
@@ -100,6 +161,11 @@ impl RunHandle {
                 }
                 let _finish = Finish(finished);
 
+                // Nothing is sent, not even homing, before the first answer.
+                let _ = first_answer.recv();
+                if let Some(signal) = controls.stop_signal() {
+                    return Ok(not_started(signal));
+                }
                 let mut injector = make_injector()?;
                 let clock = RealClock::new();
                 for remaining in (1..=request.start_delay_secs).rev() {
@@ -107,14 +173,7 @@ impl RunHandle {
                     countdown.store(remaining, Ordering::SeqCst);
                     for _ in 0..20 {
                         if let Some(signal) = controls.stop_signal() {
-                            return Ok(RunReport {
-                                reason: StopReason::Signal(signal),
-                                loops_completed: 0,
-                                events_sent: 0,
-                                elapsed_us: 0,
-                                final_lag_us: 0,
-                                max_lag_us: 0,
-                            });
+                            return Ok(not_started(signal));
                         }
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -187,8 +246,9 @@ impl RunHandle {
             None => {
                 let watching = !ignoring && self.armed.load(Ordering::SeqCst);
                 if watching && self.detector.is_activity(event, hotkeys) {
-                    // Named so a false trigger can be diagnosed from the output.
-                    println!("physical input detected: {event:?}");
+                    // The kind, so a false trigger can be diagnosed. Never which
+                    // key: under the daemon this goes to the system journal.
+                    println!("physical input detected: {}", kind_of(event));
                     if self.on_user_input == OnUserInput::Abort {
                         self.stop(StopSignal::UserInput);
                     } else {
@@ -454,6 +514,81 @@ mod tests {
         r.on_user_input = OnUserInput::Pause;
         r.resume = resume;
         r
+    }
+
+    #[test]
+    fn nothing_is_sent_when_it_starts_locked() {
+        let inj = Shared::default();
+        let copy = inj.clone();
+        let slow_to_say = || {
+            thread::sleep(Duration::from_millis(40));
+            LockState::Locked
+        };
+        let h = RunHandle::spawn(
+            request(false, false, 0),
+            move || Ok(Box::new(copy) as Box<dyn Injector>),
+            slow_to_say,
+        );
+        let begin = Instant::now();
+        while !h.is_finished() {
+            assert!(begin.elapsed() < Duration::from_secs(5), "never finished");
+            thread::sleep(Duration::from_millis(2));
+        }
+        h.finish().unwrap();
+        assert!(inj.0.lock().unwrap().log.is_empty());
+    }
+
+    #[test]
+    fn locking_stops_within_a_moment() {
+        let locked = Arc::new(AtomicBool::new(false));
+        let (inj, seen) = (Shared::default(), locked.clone());
+        let copy = inj.clone();
+        let h = RunHandle::spawn(
+            request(false, false, 0),
+            move || Ok(Box::new(copy) as Box<dyn Injector>),
+            move || match seen.load(Ordering::SeqCst) {
+                true => LockState::Locked,
+                false => LockState::Unlocked,
+            },
+        );
+        wait_for_first_event(&inj);
+        locked.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(150));
+        assert!(h.is_finished(), "still running");
+        h.finish().unwrap();
+        assert_released(&inj);
+    }
+
+    #[test]
+    fn no_answer_lets_go_of_everything_until_there_is_one() {
+        let hung = Arc::new(AtomicBool::new(false));
+        let (inj, seen) = (Shared::default(), hung.clone());
+        let copy = inj.clone();
+        let h = RunHandle::spawn(
+            request(false, false, 0),
+            move || Ok(Box::new(copy) as Box<dyn Injector>),
+            move || {
+                while seen.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                LockState::Unlocked
+            },
+        );
+        wait_for_first_event(&inj);
+        hung.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(500));
+        assert_released(&inj);
+        hung.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(inj.0.lock().unwrap().log.last(), Some(&press("KeyW")));
+        h.stop(StopSignal::Interrupted);
+        h.finish().unwrap();
+    }
+
+    #[test]
+    fn what_is_printed_about_input_is_the_same_for_every_key() {
+        assert_eq!(kind_of(&press("KeyH")), "a key");
+        assert_eq!(kind_of(&press("KeyH")), kind_of(&press("Digit2")));
     }
 
     #[test]

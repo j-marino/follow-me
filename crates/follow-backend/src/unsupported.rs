@@ -37,6 +37,10 @@ pub fn virtual_screen() -> Option<(i32, i32, i32, i32)> {
     None
 }
 
+pub fn monitors() -> Vec<follow_core::screens::Area> {
+    Vec::new()
+}
+
 pub fn lock_state() -> LockState {
     LockState::Unknown
 }

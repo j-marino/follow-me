@@ -1,0 +1,6 @@
+format = 1
+description = "Jump: a tap of Space"
+
+[[steps]]
+action = "tap"
+keys = ["Space"]

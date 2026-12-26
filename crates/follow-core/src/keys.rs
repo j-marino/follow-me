@@ -125,6 +125,19 @@ keys![
     ("NumpadDecimal", 99, 83, 0x53, false),
     ("IntlBackslash", 100, 86, 0x56, false),
     ("ContextMenu", 101, 127, 0x5D, true),
+    // Keyboards rarely have these, but mice and macro pads send them.
+    ("F13", 104, 183, 0x64, false),
+    ("F14", 105, 184, 0x65, false),
+    ("F15", 106, 185, 0x66, false),
+    ("F16", 107, 186, 0x67, false),
+    ("F17", 108, 187, 0x68, false),
+    ("F18", 109, 188, 0x69, false),
+    ("F19", 110, 189, 0x6A, false),
+    ("F20", 111, 190, 0x6B, false),
+    ("F21", 112, 191, 0x6C, false),
+    ("F22", 113, 192, 0x6D, false),
+    ("F23", 114, 193, 0x6E, false),
+    ("F24", 115, 194, 0x76, false),
     ("ControlLeft", 224, 29, 0x1D, false),
     ("ShiftLeft", 225, 42, 0x2A, false),
     ("AltLeft", 226, 56, 0x38, false),
@@ -224,7 +237,7 @@ mod tests {
     fn non_extended_scancodes_match_evdev() {
         // Linux key codes below 89 are the PC set-1 scancodes, which gives an
         // independent check on both columns.
-        for k in KEYS.iter().filter(|k| !k.ext) {
+        for k in KEYS.iter().filter(|k| !k.ext && k.evdev < 89) {
             assert_eq!(k.scan, k.evdev, "{}", k.name);
         }
     }
@@ -239,5 +252,9 @@ mod tests {
         let w = Key::from_name("KeyW").unwrap().info().unwrap();
         assert_eq!((w.hid, w.evdev, w.scan), (26, 17, 0x11));
         assert_eq!(Key::from_scan(0x45, true), Key::from_name("NumLock"));
+        let f13 = Key::from_name("F13").unwrap().info().unwrap();
+        assert_eq!((f13.hid, f13.evdev, f13.scan), (104, 183, 0x64));
+        let f24 = Key::from_name("F24").unwrap().info().unwrap();
+        assert_eq!((f24.hid, f24.evdev, f24.scan), (115, 194, 0x76));
     }
 }

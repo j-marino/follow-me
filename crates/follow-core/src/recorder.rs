@@ -33,6 +33,15 @@ impl<W: Write> Recorder<W> {
     /// auto-repeat, and releases of keys that were already down when recording
     /// started (such as the tail of the start hotkey).
     pub fn feed(&mut self, captured: &CapturedEvent) -> Result<()> {
+        match self.accept(captured) {
+            Some(event) => self.write(&event),
+            None => Ok(()),
+        }
+    }
+
+    /// The first half of [`Self::feed`], for holding events back: what to
+    /// record for an event, if anything.
+    pub fn accept(&mut self, captured: &CapturedEvent) -> Option<TimedEvent> {
         let keep = match captured.event {
             InputEvent::Key { key, .. } if self.hotkeys.contains(key) => false,
             InputEvent::Key { key, down: true } => self.keys.insert(key),
@@ -44,14 +53,16 @@ impl<W: Write> Recorder<W> {
             } => self.buttons.remove(&button),
             _ => true,
         };
-        if keep {
-            let t = captured.at_us.saturating_sub(self.start_us);
-            self.writer.write(&TimedEvent {
-                t,
-                event: captured.event,
-            })?;
-            self.count += 1;
-        }
+        keep.then(|| TimedEvent {
+            t: captured.at_us.saturating_sub(self.start_us),
+            event: captured.event,
+        })
+    }
+
+    /// The second half of [`Self::feed`].
+    pub fn write(&mut self, event: &TimedEvent) -> Result<()> {
+        self.writer.write(event)?;
+        self.count += 1;
         Ok(())
     }
 }
@@ -86,11 +97,8 @@ mod tests {
                 (1400, k("F9"), true),
             ];
             for (at_us, key, down) in stream {
-                rec.feed(&CapturedEvent {
-                    at_us,
-                    event: InputEvent::Key { key, down },
-                })
-                .unwrap();
+                rec.feed(&CapturedEvent::new(at_us, InputEvent::Key { key, down }))
+                    .unwrap();
             }
             assert_eq!(rec.count, 2);
         }

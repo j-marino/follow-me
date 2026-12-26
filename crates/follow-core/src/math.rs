@@ -7,7 +7,7 @@
 
 use crate::duration::parse_us;
 use crate::event::{InputEvent, MouseButton, TimedEvent};
-use crate::keys::Key;
+use crate::keys::{Key, KEYS};
 use crate::recording::{Header, Recording};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,21 @@ pub const MOTION_INTERVAL_US: u64 = 8_000;
 const MAX_EVENTS: usize = 2_000_000;
 /// Limits preparation work too, as a repeat of waits makes no events at all.
 const MAX_WORK: u64 = 2_000_000;
+/// Motion worked out and inputs sorted over a whole script, even if they end up
+/// making no events, as a file can hide hours of that in a few lines.
+const MAX_SAMPLES: u64 = 20_000_000;
+/// The furthest one step can move, leaving room for any difference within `i32`.
+const MAX_COUNTS: f64 = 1e9;
+/// Closer than this to a whole count is whole, apart from floating point error.
+const WHOLE: f64 = 1e-6;
 
-fn default_tap() -> String {
+pub(crate) fn default_tap() -> String {
     "50ms".into()
 }
-fn default_turns() -> f64 {
+pub(crate) fn default_turns() -> f64 {
     1.0
 }
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -135,13 +142,36 @@ fn finite(name: &str, value: f64) -> Result<f64> {
 struct Ctx {
     units_per_degree: Option<f64>,
     absolute: bool,
-    /// Where the pointer is, when positions are absolute.
-    cursor: Option<(i64, i64)>,
+    /// The first `move_to` written, for absolute motion. Motion needs one
+    /// written before it, and any that plays before it starts from there.
+    placed: Option<(i64, i64)>,
+    /// The part of a count that rounding has held back, carried to the next step
+    /// so that fractional steps add up exactly.
+    carry: (f64, f64),
     work: u64,
+    samples: u64,
+}
+
+impl Ctx {
+    fn sample(&mut self, count: u64) -> Result<()> {
+        self.samples = self.samples.saturating_add(count);
+        if self.samples > MAX_SAMPLES {
+            bail!("this script is too much work to prepare; shorten it, or loop it with [repeat]");
+        }
+        Ok(())
+    }
+}
+
+fn known_keys(keys: &[Key]) -> Result<()> {
+    match keys.iter().find(|key| !KEYS.iter().any(|k| k.hid == key.0)) {
+        Some(key) => bail!("{key} isn't a key that can be played"),
+        None => Ok(()),
+    }
 }
 
 /// Emits motion along `path`, which maps progress (0 to 1) to an offset from
 /// the start. Rounds the running total, not each delta, so error can't build up.
+/// It's always relative here, and [`place`] turns it into positions.
 fn motion(
     out: &mut Vec<TimedEvent>,
     ctx: &mut Ctx,
@@ -153,44 +183,67 @@ fn motion(
     if steps > MAX_WORK {
         bail!("motion lasting this long is too large to prepare; shorten it and loop it with [repeat]");
     }
-    let base = if ctx.absolute {
-        match ctx.cursor {
-            Some(at) => at,
-            None => bail!("in absolute mouse mode, motion needs a move_to step before it"),
-        }
-    } else {
-        (0, 0)
-    };
+    ctx.sample(steps)?;
+    if ctx.absolute && ctx.placed.is_none() {
+        bail!("in absolute mouse mode, motion needs a move_to step before it");
+    }
     let (mut sent_x, mut sent_y) = (0i64, 0i64);
+    let mut at = ctx.carry;
     for i in 1..=steps {
         let (x, y) = path(i as f64 / steps as f64);
-        let (target_x, target_y) = (x.round() as i64, y.round() as i64);
+        if !(x.abs() <= MAX_COUNTS && y.abs() <= MAX_COUNTS) {
+            bail!("that's too far to move in one step");
+        }
+        at = (ctx.carry.0 + x, ctx.carry.1 + y);
+        let (target_x, target_y) = (at.0.round() as i64, at.1.round() as i64);
         let (dx, dy) = (target_x - sent_x, target_y - sent_y);
         if dx != 0 || dy != 0 {
             sent_x = target_x;
             sent_y = target_y;
-            let event = if ctx.absolute {
-                InputEvent::MoveAbs {
-                    x: (base.0 + target_x) as i32,
-                    y: (base.1 + target_y) as i32,
-                }
-            } else {
-                InputEvent::MoveRel {
-                    dx: dx as i32,
-                    dy: dy as i32,
-                }
-            };
             out.push(TimedEvent {
                 // Exact fraction, and can't overflow as a wider type.
                 t: start.saturating_add(
                     (u128::from(duration) * u128::from(i) / u128::from(steps)) as u64,
                 ),
-                event,
+                event: InputEvent::MoveRel {
+                    dx: i32::try_from(dx).context("that's too far to move at once")?,
+                    dy: i32::try_from(dy).context("that's too far to move at once")?,
+                },
             });
         }
     }
-    if ctx.absolute {
-        ctx.cursor = Some((base.0 + sent_x, base.1 + sent_y));
+    let left = |at: f64, sent: i64| {
+        let left = at - sent as f64;
+        if left.abs() < WHOLE {
+            0.0
+        } else {
+            left
+        }
+    };
+    ctx.carry = (left(at.0, sent_x), left(at.1, sent_y));
+    Ok(())
+}
+
+/// Turns an absolute script's motion into screen positions, in the order it
+/// plays, so that movement at the same time combines.
+fn place(events: &mut [TimedEvent], from: Option<(i64, i64)>) -> Result<()> {
+    let mut cursor = from;
+    for e in events {
+        match e.event {
+            InputEvent::MoveAbs { x, y } => cursor = Some((x.into(), y.into())),
+            InputEvent::MoveRel { dx, dy } => {
+                let Some((x, y)) = cursor else {
+                    bail!("in absolute mouse mode, motion needs a move_to step before it");
+                };
+                let (x, y) = (x + i64::from(dx), y + i64::from(dy));
+                cursor = Some((x, y));
+                e.event = InputEvent::MoveAbs {
+                    x: i32::try_from(x).context("that moves too far off the screen")?,
+                    y: i32::try_from(y).context("that moves too far off the screen")?,
+                };
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -223,6 +276,8 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
             if keys.is_empty() && buttons.is_empty() {
                 bail!("hold needs at least one key or button");
             }
+            known_keys(keys)?;
+            ctx.sample((keys.len() + buttons.len()) as u64)?;
             let end = start.saturating_add(duration_of(duration)?);
             press(out, start, keys, buttons, true);
             press(out, end, keys, buttons, false);
@@ -236,6 +291,8 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
             if keys.is_empty() && buttons.is_empty() {
                 bail!("tap needs at least one key or button");
             }
+            known_keys(keys)?;
+            ctx.sample((keys.len() + buttons.len()) as u64)?;
             let end = start.saturating_add(duration_of(hold)?);
             press(out, start, keys, buttons, true);
             press(out, end, keys, buttons, false);
@@ -297,7 +354,8 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
             if !ctx.absolute {
                 bail!("move_to needs the preset's mouse mode to be absolute");
             }
-            ctx.cursor = Some((i64::from(*x), i64::from(*y)));
+            ctx.placed.get_or_insert((i64::from(*x), i64::from(*y)));
+            ctx.carry = (0.0, 0.0);
             out.push(TimedEvent {
                 t: start,
                 event: InputEvent::MoveAbs { x: *x, y: *y },
@@ -329,9 +387,30 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
         }
         Step::Together { steps } => {
             let mut end = start;
+            let from = out.len();
+            let mut ranked = Vec::new();
             for s in steps {
+                let child = out.len();
                 end = end.max(compile_step(s, start, ctx, out)?);
+                // At equal times, motion goes first between the steps, but never
+                // before an input its own step put ahead of it: a click and then a
+                // move_to mustn't become a drag.
+                let (mut at, mut after_input) = (None, false);
+                for e in &out[child..] {
+                    if at != Some(e.t) {
+                        (at, after_input) = (Some(e.t), false);
+                    }
+                    after_input |= !e.event.is_motion();
+                    ranked.push((e.t, after_input, *e));
+                }
             }
+            ctx.sample(ranked.len() as u64)?;
+            // Stable, so keys at the same time stay in the order they were written.
+            // A button released at the end of a line mustn't miss its last step, and
+            // one pressed at the end of a line should press where the line ends.
+            ranked.sort_by_key(|(t, after_input, _)| (*t, *after_input));
+            out.truncate(from);
+            out.extend(ranked.into_iter().map(|(.., e)| e));
             end
         }
         Step::Repeat { count, steps } => {
@@ -372,8 +451,10 @@ pub fn compile_with(
     let mut ctx = Ctx {
         units_per_degree,
         absolute,
-        cursor: None,
+        placed: None,
+        carry: (0.0, 0.0),
         work: 0,
+        samples: 0,
     };
     let mut events = Vec::new();
     let mut t = 0;
@@ -381,34 +462,29 @@ pub fn compile_with(
         t = compile_step(step, t, &mut ctx, &mut events)
             .with_context(|| format!("step {}", i + 1))?;
     }
-    // Stable, so keys at the same time stay in the order they were written. Motion
-    // goes first: a button released at the end of a line must not miss its last
-    // step, and one pressed at the end of a line should press where the line ends.
-    events.sort_by_key(|e| {
-        (
-            e.t,
-            !matches!(
-                e.event,
-                InputEvent::MoveRel { .. } | InputEvent::MoveAbs { .. }
-            ),
-        )
-    });
-    // The player takes a loop's length from its last event. This no-op keeps a
-    // trailing wait, which would otherwise be lost.
+    if absolute {
+        place(&mut events, ctx.placed)?;
+    }
+    // The player takes a loop's length from its last event. This keeps a trailing
+    // wait, which would otherwise be lost.
     if events.last().is_none_or(|e| e.t < t) {
-        let event = match (absolute, ctx.cursor) {
-            (false, _) => InputEvent::MoveRel { dx: 0, dy: 0 },
-            (true, Some((x, y))) => InputEvent::MoveAbs {
-                x: x as i32,
-                y: y as i32,
-            },
-            (true, None) => InputEvent::Wheel { dx: 0, dy: 0 },
-        };
-        events.push(TimedEvent { t, event });
+        events.push(TimedEvent {
+            t,
+            event: InputEvent::END_MARKER,
+        });
     }
     Ok(Recording {
         header: Header::new(false),
         events,
+    })
+}
+
+/// Whether any step jumps to a screen position.
+pub fn has_move_to(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::MoveTo { .. } => true,
+        Step::Together { steps } | Step::Repeat { steps, .. } => has_move_to(steps),
+        _ => false,
     })
 }
 
@@ -418,8 +494,20 @@ pub fn correct(recording: &Recording, correction: MouseCorrection) -> Recording 
     match correction {
         MouseCorrection::None => {}
         MouseCorrection::Remove => {
+            // Older versions marked a trailing wait with a move of nothing.
+            let end = out
+                .events
+                .last()
+                .filter(|e| matches!(e.event, InputEvent::MoveRel { dx: 0, dy: 0 }))
+                .map(|e| e.t);
             out.events
                 .retain(|e| !matches!(e.event, InputEvent::MoveRel { .. }));
+            if let Some(t) = end {
+                out.events.push(TimedEvent {
+                    t,
+                    event: InputEvent::END_MARKER,
+                });
+            }
         }
         MouseCorrection::CloseLoop => close_loop(&mut out.events),
     }
@@ -946,10 +1034,157 @@ mod tests {
         let trailing =
             compile_with(&[Step::MoveTo { x: 7, y: 8 }, wait.clone()], None, true).unwrap();
         assert_eq!(trailing.duration_us(), 1_000_000);
-        assert_eq!(trailing.events[1].event, InputEvent::MoveAbs { x: 7, y: 8 });
+        assert_eq!(trailing.events[1].event, InputEvent::END_MARKER);
         assert_eq!(
             compile_with(&[wait], None, true).unwrap().duration_us(),
             1_000_000
         );
+    }
+
+    fn tap_left(hold: &str) -> Step {
+        Step::Tap {
+            keys: vec![],
+            buttons: vec![MouseButton::Left],
+            hold: hold.into(),
+        }
+    }
+
+    #[test]
+    fn inputs_then_a_move_to_keep_the_order_written() {
+        let left = |down| InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+        };
+        let at = |x| InputEvent::MoveAbs { x, y: x };
+        let click = [
+            Step::MoveTo { x: 10, y: 10 },
+            tap_left("30ms"),
+            Step::MoveTo { x: 500, y: 500 },
+        ];
+        let played: Vec<InputEvent> = compile_with(&click, None, true)
+            .unwrap()
+            .events
+            .iter()
+            .map(|e| e.event)
+            .collect();
+        assert_eq!(
+            played,
+            [at(10), left(true), left(false), at(500)],
+            "not a drag"
+        );
+
+        let scroll = [
+            Step::MoveTo { x: 10, y: 10 },
+            Step::Scroll { dx: 0, dy: 1 },
+            Step::MoveTo { x: 500, y: 500 },
+        ];
+        let r = compile_with(&scroll, None, true).unwrap();
+        assert_eq!(r.events[1].event, InputEvent::Wheel { dx: 0, dy: 1 });
+    }
+
+    #[test]
+    fn fractional_steps_add_up_exactly() {
+        let many = Step::Repeat {
+            count: 500,
+            steps: vec![line(33.3, 0.0, "8ms")],
+        };
+        assert_eq!(net(&compile(&[many], None).unwrap()), (16_650, 0));
+        let closed = [
+            line(33.4, 0.0, "80ms"),
+            line(33.4, 0.0, "80ms"),
+            line(-66.8, 0.0, "80ms"),
+        ];
+        assert_eq!(net(&compile(&closed, None).unwrap()), (0, 0));
+    }
+
+    #[test]
+    fn movement_together_combines_in_absolute_mode_too() {
+        let steps = [
+            Step::MoveTo { x: 0, y: 0 },
+            Step::Together {
+                steps: vec![line(100.0, 0.0, "80ms"), line(0.0, 100.0, "80ms")],
+            },
+        ];
+        let r = compile_with(&steps, None, true).unwrap();
+        let last = r.events.last().unwrap().event;
+        assert_eq!(last, InputEvent::MoveAbs { x: 100, y: 100 });
+        for e in r.events.iter().filter(|e| e.t % 8000 == 0) {
+            let after = r.events.iter().rfind(|o| o.t == e.t).unwrap();
+            if let InputEvent::MoveAbs { x, y } = after.event {
+                assert_eq!(x, y, "diagonal at {}", e.t);
+            }
+        }
+    }
+
+    #[test]
+    fn movement_too_far_is_refused() {
+        for far in [1e10, -1e10, 1e300] {
+            assert!(compile(&[line(far, 0.0, "8ms")], None).is_err(), "{far}");
+        }
+        let off_the_edge = [Step::MoveTo { x: i32::MAX, y: 0 }, line(100.0, 0.0, "80ms")];
+        assert!(compile_with(&off_the_edge, None, true).is_err());
+    }
+
+    #[test]
+    fn keys_that_dont_exist_are_refused() {
+        let bad = Step::Tap {
+            keys: vec![Key(65535)],
+            buttons: vec![],
+            hold: "1ms".into(),
+        };
+        assert!(compile(&[bad], None).is_err());
+    }
+
+    #[test]
+    fn a_tiny_script_cant_take_hours_to_check() {
+        let steps = [Step::Repeat {
+            count: 60,
+            steps: vec![line(0.0, 0.0, "16000s")],
+        }];
+        assert!(compile(&steps, None).is_err());
+        assert!(compile(&[line(1.0, 0.0, &("0".repeat(300_000) + "8ms"))], None).is_err());
+    }
+
+    #[test]
+    fn trailing_waits_survive_removing_mouse_movement() {
+        let steps = [
+            tap_left("30ms"),
+            Step::Wait {
+                duration: "3s".into(),
+            },
+        ];
+        let r = compile(&steps, None).unwrap();
+        let removed = correct(&r, MouseCorrection::Remove);
+        assert_eq!(removed.duration_us(), 3_030_000);
+
+        // As saved by versions before end markers.
+        let old = Recording {
+            header: Header::new(false),
+            events: vec![TimedEvent {
+                t: 2_000_000,
+                event: InputEvent::MoveRel { dx: 0, dy: 0 },
+            }],
+        };
+        let removed = correct(&old, MouseCorrection::Remove);
+        assert_eq!(removed.duration_us(), 2_000_000);
+    }
+
+    #[test]
+    fn movement_before_a_later_move_to_still_compiles() {
+        let steps = [Step::Together {
+            steps: vec![
+                Step::Repeat {
+                    count: 1,
+                    steps: vec![
+                        Step::Wait {
+                            duration: "1s".into(),
+                        },
+                        Step::MoveTo { x: 500, y: 400 },
+                    ],
+                },
+                line(300.0, 0.0, "3s"),
+            ],
+        }];
+        compile_with(&steps, None, true).unwrap();
     }
 }

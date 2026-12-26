@@ -1,0 +1,16 @@
+format = 1
+description = "A hexagon, drawn from its top corner, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2608ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 113, dy = 65, duration = "435ms" },
+    { action = "line", dx = 0, dy = 130, duration = "434ms" },
+    { action = "line", dx = -113, dy = 65, duration = "435ms" },
+    { action = "line", dx = -113, dy = -65, duration = "435ms" },
+    { action = "line", dx = 0, dy = -130, duration = "434ms" },
+    { action = "line", dx = 113, dy = -65, duration = "435ms" },
+  ] },
+]

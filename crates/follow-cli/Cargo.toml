@@ -2,6 +2,7 @@
 name = "follow-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "follow-me"

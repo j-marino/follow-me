@@ -29,6 +29,12 @@ pub enum Item {
         points: Vec<[f32; 2]>,
         colour: Rgba,
     },
+    /// An arrowhead on a line, tip first. Unlike a polygon it has no outline, so
+    /// it reads as part of the line.
+    Arrow {
+        points: [[f32; 2]; 3],
+        colour: Rgba,
+    },
     Label {
         at: [f32; 2],
         text: String,
@@ -87,6 +93,13 @@ impl Scene {
                         points.iter().copied().map(pos).collect(),
                         colour32(*colour, opacity),
                         egui::Stroke::new(1.0_f32, colour32([0, 0, 0, 255], opacity)),
+                    ));
+                }
+                Item::Arrow { points, colour } => {
+                    painter.add(egui::Shape::convex_polygon(
+                        points.map(pos).to_vec(),
+                        colour32(*colour, opacity),
+                        egui::Stroke::NONE,
                     ));
                 }
                 Item::Label { at, text, colour } => {
@@ -208,6 +221,22 @@ impl Scene {
                         );
                     }
                 }
+                Item::Arrow { points, colour } => {
+                    let mut b = PathBuilder::new();
+                    b.move_to(points[0][0], points[0][1]);
+                    b.line_to(points[1][0], points[1][1]);
+                    b.line_to(points[2][0], points[2][1]);
+                    b.close();
+                    if let Some(path) = b.finish() {
+                        pixmap.fill_path(
+                            &path,
+                            &paint_of(*colour),
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
                 Item::Label { at, text, colour } => {
                     if let Some(font) = &font {
                         draw_label(&mut pixmap, font, *at, text, *colour, opacity);
@@ -315,6 +344,20 @@ mod tests {
             (i32::from(p[0]) - 100).abs() <= 2,
             "colour is premultiplied: {p:?}"
         );
+    }
+
+    #[test]
+    fn arrowheads_are_filled_and_nothing_else_is_touched() {
+        let scene = Scene {
+            items: vec![Item::Arrow {
+                points: [[40.0, 20.0], [20.0, 10.0], [20.0, 30.0]],
+                colour: [255, 0, 0, 255],
+            }],
+        };
+        let image = scene.rasterize(50, 40, 1.0);
+        let alpha = |x: usize, y: usize| image[(y * 50 + x) * 4 + 3];
+        assert_eq!(alpha(25, 20), 255);
+        assert_eq!(alpha(45, 20), 0, "clear beyond the tip");
     }
 
     #[test]

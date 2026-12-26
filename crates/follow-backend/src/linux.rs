@@ -8,13 +8,19 @@ use evdev::{AttributeSet, Device, EventSummary, EventType, KeyCode, RelativeAxis
 use follow_core::event::{mono_us, CapturedEvent, InputEvent, MouseButton};
 use follow_core::keys::{Key, KEYS};
 use follow_core::player::Injector;
-use std::collections::HashSet;
+use follow_core::screens::Area;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::randr;
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 /// Capture skips this device, so playback is never mistaken for the user.
 const VIRTUAL_DEVICE_NAME: &str = "follow-me virtual input";
@@ -52,13 +58,7 @@ fn is_input_device(device: &Device) -> bool {
 /// Reads one device until it disappears, combining the parts of each hardware
 /// report so one motion isn't split into separate X and Y events.
 fn read_device(mut device: Device, tx: Sender<CapturedEvent>) {
-    let send = |event| {
-        tx.send(CapturedEvent {
-            at_us: mono_us(),
-            event,
-        })
-        .is_ok()
-    };
+    let send = |event| tx.send(CapturedEvent::new(mono_us(), event)).is_ok();
     let (mut dx, mut dy, mut wheel_x, mut wheel_y) = (0, 0, 0, 0);
     loop {
         let Ok(events) = device.fetch_events() else {
@@ -123,6 +123,10 @@ pub fn start_capture(tx: Sender<CapturedEvent>) -> Result<()> {
     let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     let found = scan(&tx, &open);
     if found == 0 {
+        // Devices aren't readable directly, as usual: the approved helper reads them.
+        if crate::linux_helper::installed().is_some() {
+            return crate::linux_helper::start_capture(tx);
+        }
         anyhow::bail!(
             "no readable keyboards or mice under /dev/input; run `follow-me doctor` for how to fix this"
         );
@@ -164,6 +168,15 @@ fn raw(event_type: EventType, code: u16, value: i32) -> evdev::InputEvent {
 }
 
 pub fn new_injector() -> Result<Box<dyn Injector>> {
+    // Capture through the helper means playing through it too.
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
+    if crate::linux_helper::is_running() || !writable && crate::linux_helper::installed().is_some()
+    {
+        return crate::linux_helper::new_injector();
+    }
     let mut keys = AttributeSet::<KeyCode>::new();
     for k in KEYS {
         keys.insert(KeyCode::new(k.evdev));
@@ -215,6 +228,8 @@ impl Injector for UinputInjector {
                     rel(RelativeAxisCode::REL_Y, dy),
                 ]
             }
+            // Only marks where a script ends.
+            InputEvent::Wheel { dx: 0, dy: 0 } => return Ok(()),
             InputEvent::Wheel { dx, dy } => {
                 vec![
                     rel(RelativeAxisCode::REL_HWHEEL, dx),
@@ -253,8 +268,6 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Not every screen locker sets logind's hint (swaylock doesn't by default), so
-/// `Unlocked` is only as reliable as the desktop. See the README.
 pub fn open_overlay(
     _: (i32, i32),
     _: (i32, i32),
@@ -267,30 +280,159 @@ pub fn virtual_screen() -> Option<(i32, i32, i32, i32)> {
     None
 }
 
+/// From RandR. Not through XWayland, whose positions and sizes aren't the real ones.
+pub fn monitors() -> Vec<Area> {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if set("WAYLAND_DISPLAY") || !set("DISPLAY") {
+        return Vec::new();
+    }
+    x11_monitors().unwrap_or_default()
+}
+
+fn x11_monitors() -> Result<Vec<Area>> {
+    let (x11, screen) = x11rb::connect(None)?;
+    let root = x11.setup().roots.get(screen).context("no X screen")?.root;
+    let mut monitors = randr::get_monitors(&x11, root, true)?.reply()?.monitors;
+    monitors.sort_by_key(|m| (!m.primary, m.x, m.y));
+    Ok(monitors
+        .iter()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| Area::new(m.x.into(), m.y.into(), m.width.into(), m.height.into()))
+        .collect())
+}
+
+/// Not every screen locker sets logind's hint (swaylock doesn't by default), so
+/// `Unlocked` is only as reliable as the desktop. See the README. Switched away
+/// from counts as locked, as what's typed then is someone's login.
 pub fn lock_state() -> LockState {
-    let session = std::env::var("XDG_SESSION_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            // A systemd user service has no session of its own.
-            let uid = command_output("id", &["-u"])?;
-            command_output("loginctl", &["show-user", &uid, "-p", "Display", "--value"])
-                .filter(|s| !s.is_empty())
-        });
-    let Some(session) = session else {
+    static LOGIND: Mutex<Option<Logind>> = Mutex::new(None);
+    let mut logind = LOGIND.lock().unwrap_or_else(|e| e.into_inner());
+    if logind.is_none() {
+        *logind = Logind::connect().ok();
+    }
+    let Some(asked) = logind.as_mut().map(Logind::ask) else {
         return LockState::Unknown;
     };
-    match command_output(
-        "loginctl",
-        &["show-session", &session, "-p", "LockedHint", "--value"],
-    )
-    .as_deref()
-    {
-        Some("yes") => LockState::Locked,
-        Some("no") => LockState::Unlocked,
-        _ => LockState::Unknown,
+    asked.unwrap_or_else(|_| {
+        // The bus, logind or the session may have gone, so start again next time.
+        *logind = None;
+        LockState::Unknown
+    })
+}
+
+const LOGIN1: &str = "org.freedesktop.login1";
+const LOGIND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A connection that's kept, as the lock is checked 50 times a second.
+struct Logind {
+    bus: Connection,
+    session: OwnedObjectPath,
+}
+
+impl Logind {
+    fn connect() -> Result<Self> {
+        let bus = zbus::blocking::connection::Builder::system()?
+            .method_timeout(LOGIND_TIMEOUT)
+            .build()?;
+        let own = std::env::var("XDG_SESSION_ID")
+            .ok()
+            .filter(|id| !id.is_empty());
+        let session = match own {
+            Some(id) => bus
+                .call_method(
+                    Some(LOGIN1),
+                    "/org/freedesktop/login1",
+                    Some("org.freedesktop.login1.Manager"),
+                    "GetSession",
+                    &(id,),
+                )?
+                .body()
+                .deserialize()?,
+            // A systemd user service has no session of its own.
+            None => desktop_session(&bus)?,
+        };
+        Ok(Logind { bus, session })
+    }
+
+    fn ask(&mut self) -> Result<LockState> {
+        let mut state = session_state(&self.bus, &self.session)?;
+        // A terminal such as tmux can carry an older session than the desktop's.
+        if state.active == Some(false) {
+            if let Ok(desktop) = desktop_session(&self.bus) {
+                if desktop != self.session {
+                    state = session_state(&self.bus, &desktop)?;
+                    self.session = desktop;
+                }
+            }
+        }
+        Ok(state.lock_state())
     }
 }
+
+fn properties(
+    bus: &Connection,
+    path: &OwnedObjectPath,
+    interface: &str,
+) -> Result<HashMap<String, OwnedValue>> {
+    Ok(bus
+        .call_method(
+            Some(LOGIN1),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &(interface,),
+        )?
+        .body()
+        .deserialize()?)
+}
+
+fn desktop_session(bus: &Connection) -> Result<OwnedObjectPath> {
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    let user: OwnedObjectPath = bus
+        .call_method(
+            Some(LOGIN1),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "GetUser",
+            &(uid,),
+        )?
+        .body()
+        .deserialize()?;
+    let display = properties(bus, &user, "org.freedesktop.login1.User")?
+        .remove("Display")
+        .context("logind names no desktop session")?;
+    let (id, path): (String, OwnedObjectPath) = display.try_into()?;
+    anyhow::ensure!(!id.is_empty(), "this user has no desktop session");
+    Ok(path)
+}
+
+fn session_state(bus: &Connection, session: &OwnedObjectPath) -> Result<SessionState> {
+    let all = properties(bus, session, "org.freedesktop.login1.Session")?;
+    let flag = |name: &str| all.get(name).and_then(|value| bool::try_from(value).ok());
+    Ok(SessionState {
+        locked: flag("LockedHint"),
+        active: flag("Active"),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct SessionState {
+    locked: Option<bool>,
+    active: Option<bool>,
+}
+
+impl SessionState {
+    fn lock_state(self) -> LockState {
+        match (self.locked, self.active) {
+            (Some(true), _) | (_, Some(false)) => LockState::Locked,
+            (Some(false), _) => LockState::Unlocked,
+            (None, _) => LockState::Unknown,
+        }
+    }
+}
+
+/// How to set up input, which the helper does with a password each start.
+const HELPER_SETUP: &str = "install the input helper, which asks for your password when follow-me starts:\n  cargo build --release && sudo tools/linux/install-input-helper.sh";
 
 fn is_wsl(kernel_version: &str) -> bool {
     kernel_version.to_ascii_lowercase().contains("microsoft")
@@ -313,7 +455,7 @@ pub fn doctor() -> Vec<Check> {
         add(
             "WSL",
             CheckStatus::Fail,
-            "WSL can't see your keyboard and mouse, so the other failures here are expected. Build the Windows .exe instead; see \"Using WSL\" in the README".into(),
+            "WSL can't see your keyboard and mouse, so the other failures here are expected. Use the Windows version instead; see \"Install\" in the README, or \"Building for Windows from Linux or WSL\" in DEVELOPMENT.md".into(),
         );
     }
 
@@ -324,16 +466,77 @@ pub fn doctor() -> Vec<Check> {
         format!("{session}: follow-me works below the display server"),
     );
 
-    const SETUP: &str = "\n    sudo usermod -aG input $USER\n    echo 'KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"input\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/99-follow-me.rules\n    echo uinput | sudo tee /etc/modules-load.d/follow-me.conf\n    sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger\n  then log out and back in.\n  Note: the input group lets ANY program you run read every keystroke, including passwords.";
+    let helper = crate::linux_helper::installed();
+    if let Some(path) = &helper {
+        add(
+            "input helper",
+            CheckStatus::Ok,
+            format!(
+                "{}: follow-me asks for your password once each time it starts",
+                path.display()
+            ),
+        );
+        let policy = Path::new("/usr/share/polkit-1/actions/org.followme.input.policy").exists();
+        add(
+            "approval",
+            if policy {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Fail
+            },
+            if policy {
+                "the polkit policy is installed".into()
+            } else {
+                "the polkit policy is missing: run the install script again".into()
+            },
+        );
+        let pkexec = command_output("sh", &["-c", "command -v pkexec"])
+            .is_some_and(|o| !o.trim().is_empty());
+        if !pkexec {
+            add(
+                "approval",
+                CheckStatus::Fail,
+                "pkexec isn't installed: install polkit".into(),
+            );
+        }
+        let agent = command_output("sh", &["-c", "ps -eo args | grep -i 'polkit.*agent\\|polkit-kde\\|polkit-gnome\\|lxpolkit\\|polkit-mate' | grep -v grep"])
+            .is_some_and(|o| !o.trim().is_empty());
+        add(
+            "password prompt",
+            if agent {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            if agent {
+                "a polkit agent is running to ask for it".into()
+            } else {
+                "no polkit agent seems to be running, so nothing can ask for your password. KDE and GNOME start one; on Sway or Hyprland, start one such as polkit-kde-agent or lxpolkit".into()
+            },
+        );
+        if crate::linux_helper::is_running() {
+            add(
+                "capture",
+                CheckStatus::Ok,
+                "through the input helper".into(),
+            );
+        }
+    }
 
     let devices: Vec<(PathBuf, Device)> = evdev::enumerate()
         .filter(|(_, d)| is_input_device(d))
         .collect();
-    if devices.is_empty() {
+    if devices.is_empty() && helper.is_some() {
+        add(
+            "capture",
+            CheckStatus::Ok,
+            "through the input helper, once approved".into(),
+        );
+    } else if devices.is_empty() {
         add(
             "capture",
             CheckStatus::Fail,
-            format!("no readable keyboards or mice in /dev/input. To fix:{SETUP}"),
+            format!("no readable keyboards or mice in /dev/input. To fix, {HELPER_SETUP}"),
         );
     } else {
         let names: Vec<&str> = devices
@@ -347,16 +550,33 @@ pub fn doctor() -> Vec<Check> {
         );
     }
 
-    match std::fs::OpenOptions::new()
+    let explained = devices.is_empty();
+    let writable = std::fs::OpenOptions::new()
         .write(true)
         .open(Path::new("/dev/uinput"))
-    {
-        Ok(_) => add("inject", CheckStatus::Ok, "/dev/uinput is writable".into()),
-        Err(e) => add(
+        .is_ok();
+    if !writable && helper.is_some() {
+        add(
             "inject",
-            CheckStatus::Fail,
-            format!("cannot open /dev/uinput ({e}). To fix:{SETUP}"),
-        ),
+            CheckStatus::Ok,
+            "through the input helper, once approved".into(),
+        );
+    } else {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .open(Path::new("/dev/uinput"))
+        {
+            Ok(_) => add("inject", CheckStatus::Ok, "/dev/uinput is writable".into()),
+            Err(e) => add(
+                "inject",
+                CheckStatus::Fail,
+                if explained {
+                    format!("cannot open /dev/uinput ({e}). The setup above fixes this too.")
+                } else {
+                    format!("cannot open /dev/uinput ({e}). To fix, {HELPER_SETUP}")
+                },
+            ),
+        }
     }
 
     // Touchpads report absolute positions that the desktop turns into pointer
@@ -384,7 +604,7 @@ pub fn doctor() -> Vec<Check> {
         LockState::Unknown => add(
             "lock detection",
             CheckStatus::Warn,
-            "cannot read the lock state from logind, so scheduled runs will be skipped".into(),
+            "cannot read the lock state from logind, so scheduled runs will be skipped, and recording can't stop when the screen locks".into(),
         ),
         state => add(
             "lock detection",
@@ -454,6 +674,20 @@ mod tests {
             "Linux version 5.15.167.4-microsoft-standard-WSL2 (root@x)"
         ));
         assert!(!is_wsl("Linux version 6.18.44-fc-v5701 (gcc)"));
+    }
+
+    #[test]
+    fn switched_away_counts_as_locked() {
+        for (locked, active, expected) in [
+            (Some(false), Some(true), LockState::Unlocked),
+            (Some(true), Some(true), LockState::Locked),
+            (Some(false), Some(false), LockState::Locked),
+            (Some(false), None, LockState::Unlocked),
+            (None, None, LockState::Unknown),
+        ] {
+            let state = SessionState { locked, active };
+            assert_eq!(state.lock_state(), expected, "{locked:?} {active:?}");
+        }
     }
 
     /// Checks the hand-written key table against the evdev crate's own names.

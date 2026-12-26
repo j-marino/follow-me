@@ -52,6 +52,13 @@ impl Hotkeys {
     }
 }
 
+/// Whether a key is used to type or to move about: letters, digits, Space,
+/// Enter, Tab, Backspace, Esc, punctuation, Caps Lock, the arrows and the
+/// modifiers. Such a key as a hotkey would act whenever it's typed anywhere.
+pub fn is_typing_key(key: Key) -> bool {
+    matches!(key.0, 4..=57 | 79..=82 | 100 | 224..=231)
+}
+
 /// Pixels of accumulated motion that count as the user moving the mouse, so
 /// sensor jitter or a bumped desk doesn't abort a run.
 const MOVE_THRESHOLD: i64 = 8;
@@ -219,5 +226,37 @@ mod tests {
             100_000,
         );
         assert!(!p.idle_for(500, 200_000));
+    }
+
+    #[test]
+    fn typing_keys_are_known() {
+        for name in [
+            "KeyA",
+            "Digit0",
+            "Space",
+            "Escape",
+            "Slash",
+            "CapsLock",
+            "ArrowUp",
+            "ShiftLeft",
+            "MetaRight",
+        ] {
+            assert!(is_typing_key(Key::from_name(name).unwrap()), "{name}");
+        }
+        for name in [
+            "F1",
+            "F12",
+            "F13",
+            "F24",
+            "Pause",
+            "ScrollLock",
+            "Insert",
+            "Numpad5",
+            "PrintScreen",
+        ] {
+            if let Some(k) = Key::from_name(name) {
+                assert!(!is_typing_key(k), "{name}");
+            }
+        }
     }
 }

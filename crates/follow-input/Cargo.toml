@@ -1,0 +1,19 @@
+[package]
+name = "follow-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# The protocol and rules are a library, used by follow-me too. The helper that
+# reads and writes devices is the binary, and depends on as little as possible.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "follow-me-input"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

@@ -1,0 +1,14 @@
+format = 1
+description = "A wave 400 long, drawn from left to right, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2000ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "curve", dx = 100, dy = 0, c1x = 35, c1y = -90, c2x = 65, c2y = -90, duration = "500ms" },
+    { action = "curve", dx = 100, dy = 0, c1x = 35, c1y = 90, c2x = 65, c2y = 90, duration = "500ms" },
+    { action = "curve", dx = 100, dy = 0, c1x = 35, c1y = -90, c2x = 65, c2y = -90, duration = "500ms" },
+    { action = "curve", dx = 100, dy = 0, c1x = 35, c1y = 90, c2x = 65, c2y = 90, duration = "500ms" },
+  ] },
+]

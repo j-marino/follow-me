@@ -9,6 +9,7 @@ use crate::math::{self, MouseCorrection, Step};
 use crate::mathify;
 use crate::player::{PlayPlan, Repeat};
 use crate::recording::{Header, Recording};
+use crate::screens::ViewSettings;
 use crate::trace::{self, Placement, TraceOptions};
 use crate::vary::VaryConfig;
 use anyhow::{bail, Context, Result};
@@ -200,6 +201,7 @@ impl Default for Preset {
 
 impl Preset {
     pub fn parse(text: &str) -> Result<Preset> {
+        crate::toml_guard::check(text)?;
         let mut preset: Preset = toml::from_str(text)?;
         if preset.safety.abort_on_user_input == Some(false) {
             preset.safety.on_user_input = OnUserInput::Ignore;
@@ -215,6 +217,12 @@ impl Preset {
 
     pub fn validate(&self) -> Result<()> {
         validate_file_name(&self.recording).context("`recording`")?;
+        if ["preset.toml", "preset.toml.bak"]
+            .iter()
+            .any(|own| self.recording.eq_ignore_ascii_case(own))
+        {
+            bail!("`recording` can't be the file that holds the preset's settings");
+        }
         if !(self.speed.is_finite() && self.speed > 0.0) {
             bail!("`speed` must be greater than 0");
         }
@@ -335,6 +343,10 @@ pub enum Theme {
     Dark,
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// Program-wide settings, from `config.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -343,6 +355,10 @@ pub struct Config {
     pub timers: Timers,
     pub theme: Theme,
     pub overlay_opacity: f32,
+    /// Arrowheads on drawn paths. Only written when off, as versions without
+    /// this setting refuse a config that has it.
+    #[serde(skip_serializing_if = "is_true")]
+    pub show_arrows: bool,
     /// Speed of lines drawn with the pen, in counts per second.
     pub pen_speed: f64,
 }
@@ -354,6 +370,7 @@ impl Default for Config {
             timers: Timers::default(),
             theme: Theme::System,
             overlay_opacity: 0.6,
+            show_arrows: true,
             pen_speed: 500.0,
         }
     }
@@ -386,14 +403,40 @@ impl Config {
     }
 }
 
+/// For a name being given to a preset or template. Presets that already have one
+/// of these still load, as they work on Linux.
+pub fn validate_new_name(name: &str) -> Result<()> {
+    validate_file_name(name)?;
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            n.chars().count() == 1 && n.chars().all(|c| "0123456789¹²³".contains(c))
+        })
+    };
+    if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
+        bail!("{name:?} can't be used as a name, as Windows reserves it");
+    }
+    Ok(())
+}
+
 /// Rejects anything that could escape a preset's folder. Matters most for
 /// imported presets, which come from someone else.
+/// The longest name, in bytes, so paths stay short enough on Windows.
+pub const MAX_NAME: usize = 100;
+
 fn validate_file_name(name: &str) -> Result<()> {
+    if name.len() > MAX_NAME {
+        bail!("that name is too long: at most {MAX_NAME} letters");
+    }
     let ok = !name.is_empty()
         && !name.starts_with('.')
         && name.trim() == name
         && !name.ends_with('.')
-        && name.len() <= 100
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '));
@@ -536,11 +579,18 @@ impl PresetStore {
 
     pub fn save(&self, name: &str, preset: &Preset) -> Result<()> {
         preset.validate()?;
+        if !self.exists(name)? {
+            validate_new_name(name)?;
+            validate_new_name(&preset.recording).context("`recording`")?;
+        }
+        let text = preset.to_toml()?;
+        // Or it would save, and then never load.
+        crate::toml_guard::check(&text).context("these steps are nested too deeply to save")?;
         let dir = self.dir(name)?;
         Self::ensure_private_dir(&self.root)?;
         Self::ensure_private_dir(&self.root.join("presets"))?;
         Self::ensure_private_dir(&dir)?;
-        write_private(&dir.join("preset.toml"), preset.to_toml()?.as_bytes())
+        write_private(&dir.join("preset.toml"), text.as_bytes())
     }
 
     pub fn recording_path(&self, name: &str, preset: &Preset) -> Result<PathBuf> {
@@ -618,7 +668,7 @@ impl PresetStore {
         if events.last().is_none_or(|e| e.t < start) {
             events.push(TimedEvent {
                 t: start,
-                event: InputEvent::MoveRel { dx: 0, dy: 0 },
+                event: InputEvent::END_MARKER,
             });
         }
         Ok(Recording {
@@ -661,10 +711,11 @@ impl PresetStore {
         recording: &Recording,
     ) -> Result<()> {
         let path = self.recording_path(name, preset)?;
+        let text = recording.to_jsonl()?;
         if path.exists() {
             fs::copy(&path, path.with_extension("jsonl.bak"))?;
         }
-        self.save_recording(name, preset, recording)
+        crate::templates::files::replace_file(&path, text.as_bytes())
     }
 
     /// Turns math steps into a recording that can be amended point by point.
@@ -767,13 +818,65 @@ impl PresetStore {
         Ok(self.config()?.hotkeys())
     }
 
+    /// The macro hub, from `hub.toml`, and any mappings that couldn't be read.
+    pub fn hub(&self) -> Result<(crate::hub::Hub, Vec<String>)> {
+        let path = self.hub_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => crate::hub::Hub::from_toml(&text).map_err(anyhow::Error::msg),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn hub_path(&self) -> PathBuf {
+        self.root.join("hub.toml")
+    }
+
+    pub fn save_hub(&self, hub: &crate::hub::Hub) -> Result<()> {
+        Self::ensure_private_dir(&self.root)?;
+        crate::templates::files::replace_file(&self.hub_path(), hub.to_toml().as_bytes())
+    }
+
+    /// How the editor and overlay show things, from `view.toml`.
+    pub fn view_settings(&self) -> Result<ViewSettings> {
+        let path = self.root.join("view.toml");
+        let settings: ViewSettings = match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ViewSettings::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        settings
+            .monitor
+            .validate()
+            .with_context(|| path.display().to_string())?;
+        Ok(settings)
+    }
+
+    pub fn save_view_settings(&self, settings: &ViewSettings) -> Result<()> {
+        settings.monitor.validate()?;
+        Self::ensure_private_dir(&self.root)?;
+        write_private(
+            &self.root.join("view.toml"),
+            toml::to_string_pretty(settings)?.as_bytes(),
+        )
+    }
+
     /// The first free name built from `base`: `base`, `base-2`, `base-3`...
     pub fn unique_name(&self, base: &str) -> Result<String> {
-        if !self.exists(base)? {
-            return Ok(base.to_string());
+        // Shortened to fit, with room for a number, at a character boundary.
+        let shorten = |room: usize| {
+            let mut cut = base.len().min(room);
+            while !base.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            base[..cut].trim_end().to_string()
+        };
+        let first = shorten(MAX_NAME);
+        if !self.exists(&first)? {
+            return Ok(first);
         }
         for n in 2.. {
-            let name = format!("{base}-{n}");
+            let name = format!("{}-{n}", shorten(MAX_NAME - format!("-{n}").len()));
             if !self.exists(&name)? {
                 return Ok(name);
             }
@@ -789,10 +892,21 @@ impl PresetStore {
         if !self.exists(old)? {
             bail!("no preset named {old:?}");
         }
-        if self.exists(new)? {
+        // Only the case changing: on Windows the new name is the same folder.
+        let case_only =
+            old.to_lowercase() == new.to_lowercase() && !self.list()?.iter().any(|n| n == new);
+        if self.exists(new)? && !case_only {
             bail!("a preset named {new:?} already exists");
         }
-        fs::rename(self.dir(old)?, self.dir(new)?)?;
+        validate_new_name(new)?;
+        if case_only {
+            // Through another name, as a folder may not rename to itself.
+            let step = self.root.join("presets").join(format!("{old}.renaming"));
+            fs::rename(self.dir(old)?, &step)?;
+            fs::rename(&step, self.dir(new)?)?;
+        } else {
+            fs::rename(self.dir(old)?, self.dir(new)?)?;
+        }
         for name in self.list()? {
             // A preset that can't be read can't be updated, but mustn't stop this.
             let Ok(mut preset) = self.load(&name) else {
@@ -809,6 +923,19 @@ impl PresetStore {
                 self.save(&name, &preset)?;
             }
         }
+        // The hub too, if it can be read; one that can't is left as it is.
+        if let Ok((mut hub, problems)) = self.hub() {
+            let mut changed = false;
+            for m in &mut hub.mappings {
+                if m.preset == old {
+                    m.preset = new.to_string();
+                    changed = true;
+                }
+            }
+            if changed && problems.is_empty() {
+                self.save_hub(&hub)?;
+            }
+        }
         Ok(())
     }
 
@@ -820,6 +947,7 @@ impl PresetStore {
         if self.exists(new)? {
             bail!("a preset named {new:?} already exists");
         }
+        validate_new_name(new)?;
         let (from, to) = (self.dir(name)?, self.dir(new)?);
         Self::ensure_private_dir(&to)?;
         for entry in fs::read_dir(from)? {
@@ -884,6 +1012,9 @@ impl PresetStore {
     ) -> Result<(Preset, f64)> {
         let recording = self.load_recording(name, preset)?;
         let absolute = crate::amend::uses_absolute(&recording, preset.mouse_mode);
+        if recording.header.homed && preset.mouse_mode == MouseMode::Absolute && !absolute {
+            bail!("this recording starts from the screen's corner, which math steps can't do, so it can't be converted");
+        }
         let result = mathify::to_math(&recording, absolute, style);
         if result.steps.is_empty() {
             bail!("this recording is empty, so there's nothing to convert");
@@ -946,6 +1077,17 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrows_are_on_and_only_written_when_off() {
+        let mut config = super::Config::default();
+        assert!(config.show_arrows);
+        assert!(!toml::to_string(&config).unwrap().contains("show_arrows"));
+        config.show_arrows = false;
+        let text = toml::to_string(&config).unwrap();
+        let read: super::Config = toml::from_str(&text).unwrap();
+        assert!(!read.show_arrows);
+    }
+
     use super::*;
 
     const PLAN_EXAMPLE: &str = r#"
@@ -1485,6 +1627,34 @@ duration = "2s"
         );
     }
 
+    #[test]
+    fn a_save_that_fails_leaves_the_recording_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PresetStore::new(dir.path().to_path_buf());
+        let p = Preset::default();
+        store.save("a", &p).unwrap();
+        let one = |dy| Recording {
+            header: Header::new(false),
+            events: vec![TimedEvent {
+                t: 0,
+                event: InputEvent::Wheel { dx: 0, dy },
+            }],
+        };
+        store.amend_recording("a", &p, &one(1)).unwrap();
+        crate::templates::files::interrupt::rename_after(0);
+        assert!(store.amend_recording("a", &p, &one(2)).is_err());
+        let path = store.dir("a").unwrap().join("recording.jsonl");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(Recording::parse(&text).unwrap(), one(1));
+        let names: Vec<String> = fs::read_dir(store.dir("a").unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        store.amend_recording("a", &p, &one(3)).unwrap();
+        assert_eq!(store.load_recording("a", &p).unwrap(), one(3));
+    }
+
     fn line_png() -> Vec<u8> {
         let mut out = Vec::new();
         {
@@ -1585,17 +1755,46 @@ duration = "2s"
     }
 
     #[test]
+    fn long_names_are_refused_as_long_and_copies_are_shortened() {
+        let (_t, store) = store_with(&[]);
+        let long = "a".repeat(MAX_NAME);
+        store.save(&long, &Preset::default()).unwrap();
+        let err = store
+            .rename(&long, &"b".repeat(240))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too long"), "{err}");
+        // Shortened, it's the original's name, so it's numbered.
+        let copy = store.unique_name(&format!("{long} copy")).unwrap();
+        assert!(copy.ends_with("-2") && copy.len() == MAX_NAME, "{copy}");
+        store.save(&copy, &Preset::default()).unwrap();
+        let again = store.unique_name(&long).unwrap();
+        assert!(again.ends_with("-3") && again.len() == MAX_NAME, "{again}");
+    }
+
+    #[test]
     fn renaming_moves_everything_and_updates_chains() {
         let (_t, store) = store_with(&[
             ("a", script(vec![tap("KeyA", "10ms")])),
             ("c", chained(&[("a", 1, 0)])),
         ]);
+        let mut hub = crate::hub::Hub::default();
+        hub.mappings.push(crate::hub::Mapping::new("F13", "a"));
+        hub.mappings.push(crate::hub::Mapping::new("F14", "c"));
+        store.save_hub(&hub).unwrap();
         store.rename("a", "b").unwrap();
+        let (hub, _) = store.hub().unwrap();
+        assert_eq!(hub.mappings[0].preset, "b");
+        assert_eq!(hub.mappings[1].preset, "c");
         assert_eq!(store.list().unwrap(), ["b", "c"]);
         assert_eq!(store.load("c").unwrap().chain[0].preset, "b");
         let c = store.load("c").unwrap();
         assert!(store.load_playable("c", &c).is_ok());
         assert!(store.rename("b", "c").is_err(), "no overwriting");
+        store.rename("c", "C").unwrap();
+        assert_eq!(store.list().unwrap(), ["b", "C"]);
+        assert_eq!(store.load("C").unwrap().chain[0].preset, "b");
+        store.rename("C", "c").unwrap();
         assert!(store.rename("nope", "x").is_err());
         assert!(store.rename("b", "../escape").is_err());
         store.rename("b", "b").unwrap();
@@ -1720,9 +1919,135 @@ duration = "2s"
     }
 
     #[test]
+    fn monitor_settings_stay_out_of_the_config() {
+        use crate::screens::{Source, ViewSettings};
+        let (_t, store) = store_with(&[]);
+        let mut view = ViewSettings::default();
+        view.monitor.source = Source::Custom;
+        view.monitor.width = 3000;
+        store.save_view_settings(&view).unwrap();
+        assert_eq!(store.view_settings().unwrap(), view);
+        assert!(!store.root().join("config.toml").exists());
+
+        view.monitor.width = 10;
+        assert!(store.save_view_settings(&view).is_err());
+        assert_eq!(
+            store.view_settings().unwrap().monitor.width,
+            3000,
+            "not saved"
+        );
+
+        fs::write(store.root().join("view.toml"), "[monitor\n").unwrap();
+        assert!(store.view_settings().is_err(), "a damaged one is reported");
+    }
+
+    #[test]
     fn names_can_have_spaces() {
         let (_t, store) = store_with(&[("New preset", Preset::default())]);
         assert_eq!(store.list().unwrap(), ["New preset"]);
         assert_eq!(store.unique_name("New preset").unwrap(), "New preset-2");
+    }
+
+    fn exported(name: &str, preset: &str) -> String {
+        let recording = Recording {
+            header: Header::new(false),
+            events: vec![TimedEvent {
+                t: 1,
+                event: InputEvent::Wheel { dx: 0, dy: 1 },
+            }],
+        };
+        serde_json::to_string(&ExportFile {
+            format: 1,
+            name: name.into(),
+            preset: preset.into(),
+            recording: recording.to_jsonl().unwrap(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn an_import_cant_write_over_its_own_settings() {
+        for file in ["preset.toml", "Preset.TOML", "preset.toml.bak"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = PresetStore::new(tmp.path().to_path_buf());
+            let text = exported("x", &format!("recording = \"{file}\"\n"));
+            assert!(store.import(&text, None).is_err(), "{file}");
+        }
+    }
+
+    #[test]
+    fn names_windows_reserves_are_refused_for_new_presets_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PresetStore::new(tmp.path().to_path_buf());
+        for name in ["CON", "nul", "Aux.backup", "COM1", "lpt9"] {
+            assert!(store.save(name, &Preset::default()).is_err(), "{name}");
+            assert!(store.import(&exported(name, ""), None).is_err(), "{name}");
+        }
+        store.save("console", &Preset::default()).unwrap();
+        assert!(store.rename("console", "PRN").is_err());
+        assert!(store.duplicate("console", "COM2").is_err());
+        // One made by an older version on Linux still works.
+        let old = tmp.path().join("presets").join("aux");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("preset.toml"), "").unwrap();
+        let preset = store.load("aux").unwrap();
+        store.save("aux", &preset).unwrap();
+    }
+
+    #[test]
+    fn converting_a_homed_script_to_math_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PresetStore::new(tmp.path().to_path_buf());
+        let preset = Preset {
+            mouse_mode: MouseMode::Absolute,
+            ..Preset::default()
+        };
+        let recording = Recording {
+            header: Header::new(true),
+            events: vec![TimedEvent {
+                t: 8000,
+                event: InputEvent::MoveRel { dx: 100, dy: 100 },
+            }],
+        };
+        store.save("h", &preset).unwrap();
+        store.save_recording("h", &preset, &recording).unwrap();
+        assert!(store
+            .convert_to_math("h", &preset, mathify::Style::Lines)
+            .is_err());
+    }
+
+    #[test]
+    fn saving_never_writes_what_cant_be_loaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PresetStore::new(tmp.path().to_path_buf());
+        for depth in [10, 30, 39, 40, 41, 45, 60] {
+            let mut step = Step::Wait {
+                duration: "1ms".into(),
+            };
+            for _ in 0..depth {
+                step = Step::Repeat {
+                    count: 1,
+                    steps: vec![step],
+                };
+            }
+            let preset = Preset {
+                steps: vec![step],
+                ..Preset::default()
+            };
+            let name = format!("deep{depth}");
+            if store.save(&name, &preset).is_ok() {
+                store.load(&name).unwrap();
+            } else {
+                assert!(depth >= 39, "{depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_import_cant_record_to_a_name_windows_reserves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PresetStore::new(tmp.path().to_path_buf());
+        let text = exported("x", "recording = \"NUL\"\n");
+        assert!(store.import(&text, None).is_err());
     }
 }

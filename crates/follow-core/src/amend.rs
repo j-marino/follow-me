@@ -35,7 +35,7 @@ impl Input {
         }
     }
 
-    fn event(self, down: bool) -> InputEvent {
+    pub(crate) fn event(self, down: bool) -> InputEvent {
         match self {
             Input::Key(key) => InputEvent::Key { key, down },
             Input::Button(button) => InputEvent::Button { button, down },
@@ -114,6 +114,16 @@ pub fn path(recording: &Recording, absolute: bool) -> Vec<PathPoint> {
         }
     }
     points
+}
+
+/// How many points come before an event, in the order events play.
+pub fn points_before(points: &[PathPoint], event: usize) -> usize {
+    points.partition_point(|p| p.event.is_none_or(|at| at < event))
+}
+
+/// Whether any of the moves to `points[from..to]` goes anywhere.
+pub fn moves_between(points: &[PathPoint], from: usize, to: usize) -> bool {
+    (from.max(1)..to).any(|i| (points[i].x, points[i].y) != (points[i - 1].x, points[i - 1].y))
 }
 
 /// Where the mouse is at a moment in time, between recorded points.
@@ -203,27 +213,97 @@ pub fn drag_path(
     reach: usize,
 ) -> Recording {
     let points = path(recording, absolute);
+    drag_path_on(recording, absolute, &points, point, dx, dy, reach).recording
+}
+
+/// [`drag_path`], given the recording's path, rewriting only what it bends.
+pub struct Bent {
+    pub recording: Recording,
+    /// The points that moved. `None` where the path changed in some other way
+    /// too, so it has to be worked out afresh.
+    pub moved: Option<Moved>,
+}
+
+/// Path points that moved, by index, and where to.
+pub struct Moved {
+    pub window: std::ops::Range<usize>,
+    pub to: Vec<(f64, f64)>,
+}
+
+pub fn drag_path_on(
+    recording: &Recording,
+    absolute: bool,
+    points: &[PathPoint],
+    point: usize,
+    dx: f64,
+    dy: f64,
+    reach: usize,
+) -> Bent {
+    let unchanged = || Bent {
+        recording: recording.clone(),
+        moved: Some(Moved {
+            window: 0..0,
+            to: Vec::new(),
+        }),
+    };
     let Some(target) = points.get(point) else {
-        return recording.clone();
+        return unchanged();
     };
     if target.event.is_none() {
-        return recording.clone();
+        return unchanged();
     }
-    let reach = reach.max(1) as f64;
-    let moved: Vec<(f64, f64)> = points
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
+    let reach = reach.max(1);
+    let window = point.saturating_sub(reach - 1)..(point + reach).min(points.len());
+    let reach_f = reach as f64;
+    let moved: Vec<(f64, f64)> = window
+        .clone()
+        .map(|i| {
+            let p = points[i];
             let distance = i.abs_diff(point) as f64;
-            if distance >= reach {
-                return (p.x, p.y);
-            }
-            let weight = 0.5 * (1.0 + (std::f64::consts::PI * distance / reach).cos());
-            (p.x + dx * weight, p.y + dy * weight)
+            let weight = 0.5 * (1.0 + (std::f64::consts::PI * distance / reach_f).cos());
+            ((p.x + dx * weight).round(), (p.y + dy * weight).round())
         })
         .collect();
-
-    rewrite_path(recording, absolute, &points, &moved)
+    let at = |i: usize| -> (f64, f64) {
+        if window.contains(&i) {
+            moved[i - window.start]
+        } else {
+            (points[i].x, points[i].y)
+        }
+    };
+    let mut out = recording.clone();
+    let mut exact = true;
+    // The point after the window moves by a new step too, from a moved one.
+    let after = (window.end + 1).min(points.len());
+    for (i, p) in points.iter().enumerate().take(after).skip(window.start) {
+        let Some(event) = p.event else {
+            continue;
+        };
+        let (x, y) = at(i);
+        out.events[event].event = if absolute {
+            InputEvent::MoveAbs {
+                x: x as i32,
+                y: y as i32,
+            }
+        } else {
+            let (px, py) = at(i - 1);
+            let (dx, dy) = ((x - px) as i32, (y - py) as i32);
+            // A step of nothing isn't a point, so the path loses one.
+            exact &= (dx, dy) != (0, 0);
+            InputEvent::MoveRel { dx, dy }
+        };
+    }
+    // A relative path always starts at its origin, so moving that moves all.
+    if window.start == 0 && points[0].event.is_none() {
+        exact &= moved[0] == (points[0].x, points[0].y);
+    }
+    let before = out.events.len();
+    retain_stream(&mut out, absolute);
+    exact &= out.events.len() == before;
+    Bent {
+        recording: out,
+        moved: exact.then_some(Moved { window, to: moved }),
+    }
 }
 
 /// Writes changed positions back into a recording's motion events, and removes
@@ -355,73 +435,132 @@ pub fn remove_jitter(recording: &Recording, absolute: bool, strength: Smoothing)
 
 /// Erases part of a line, like a rubber on paper. The mouse still has to get
 /// across the gap, so it moves straight there in the same time, with any mouse
-/// button lifted. Presses wholly inside the erased part are removed, and points
-/// outside it don't move.
+/// button lifted. Presses wholly inside the erased part are removed, as is what's
+/// left of one if it no longer draws anything, or it would become a click.
+/// Points outside it don't move.
 pub fn erase_range(recording: &Recording, absolute: bool, from: usize, to: usize) -> Recording {
-    let points = path(recording, absolute);
+    erase_ranges(recording, absolute, &[(from.min(to), from.max(to))])
+}
+
+/// [`erase_range`] for several parts at once, in order along the path. It's one
+/// pass, as a brush can cross a long recording thousands of times.
+pub fn erase_ranges(recording: &Recording, absolute: bool, ranges: &[(usize, usize)]) -> Recording {
+    if ranges.is_empty() {
+        return recording.clone();
+    }
+    // Without the other stream, as its events would move the indices used below.
+    let mut base = recording.clone();
+    retain_stream(&mut base, absolute);
+    let points = path(&base, absolute);
     if points.len() < 2 {
         return recording.clone();
     }
-    let (a, b) = (from.min(points.len() - 1), to.min(points.len() - 1));
-    let (a, b) = (a.min(b), a.max(b));
-    let (start, end) = (points[a], points[b]);
-    let span = (end.t - start.t).max(1) as f64;
-    let moved: Vec<(f64, f64)> = points
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i > a && i < b {
-                let f = (p.t - start.t) as f64 / span;
-                (
-                    start.x + (end.x - start.x) * f,
-                    start.y + (end.y - start.y) * f,
-                )
-            } else {
-                (p.x, p.y)
-            }
-        })
-        .collect();
-    let mut out = rewrite_path(recording, absolute, &points, &moved);
+    let last = points.len() - 1;
+    let mut moved: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+    // Whether the move to each point is erased.
+    let mut erased = vec![false; points.len()];
+    for &(a, b) in ranges {
+        let (a, b) = (a.min(last), b.min(last));
+        let (start, end) = (points[a], points[b]);
+        let span = end.t.saturating_sub(start.t).max(1) as f64;
+        for i in a + 1..b {
+            let f = (points[i].t - start.t) as f64 / span;
+            moved[i] = (
+                start.x + (end.x - start.x) * f,
+                start.y + (end.y - start.y) * f,
+            );
+        }
+        if a < b {
+            erased[a + 1..=b].fill(true);
+        }
+    }
+    let mut out = rewrite_path(&base, absolute, &points, &moved);
 
-    // Lift mouse buttons across the gap.
-    for press in presses(&out).into_iter().rev() {
+    // What's left of each button press outside the gaps. It goes by the order of
+    // events, not their times, as a press and a move can share a microsecond.
+    let mut doomed = vec![false; out.events.len()];
+    let mut changes: Vec<(usize, bool, Input)> = Vec::new();
+    for press in presses(&out) {
         if !matches!(press.input, Input::Button(_)) {
             continue;
         }
-        let (down, up) = (press.down_t, press.up_t);
-        if down >= end.t || up <= start.t {
+        // The moves made while it's held.
+        let first = points_before(&points, press.down);
+        let past = press
+            .up
+            .map_or(points.len(), |up| points_before(&points, up));
+        let touched = if first < past {
+            erased[first..past].contains(&true)
+        } else {
+            // One that doesn't move is in a gap if the move after it is.
+            erased.get(first) == Some(&true)
+        };
+        if !touched {
             continue;
         }
-        let covers_start = down < start.t;
-        let covers_end = up > end.t && press.up.is_some();
-        let mut doomed = Vec::new();
-        if !covers_start {
-            doomed.push(press.down);
+        let mut pieces = Vec::new();
+        let mut at = first;
+        while at < past {
+            if erased[at] {
+                at += 1;
+                continue;
+            }
+            let from = at;
+            while at < past && !erased[at] {
+                at += 1;
+            }
+            // One that goes nowhere would be a click.
+            if moves_between(&points, from, at) {
+                pieces.push((from, at));
+            }
         }
-        if !covers_end {
-            doomed.extend(press.up);
+        doomed[press.down] = pieces.first().is_none_or(|piece| piece.0 != first);
+        if let Some(up) = press.up {
+            doomed[up] = pieces.last().is_none_or(|piece| piece.1 != past);
         }
-        doomed.sort_unstable();
-        for i in doomed.into_iter().rev() {
-            out.events.remove(i);
-        }
-        let mut insert = |t: u64, down: bool| {
-            let at = out.events.partition_point(|e| e.t <= t);
-            out.events.insert(
-                at,
-                TimedEvent {
-                    t,
-                    event: press.input.event(down),
-                },
-            );
-        };
-        if covers_start {
-            insert(start.t, false);
-        }
-        if covers_end {
-            insert(end.t, true);
+        for (from, to) in pieces {
+            if from != first {
+                if let Some(event) = points[from - 1].event {
+                    changes.push((event, true, press.input));
+                }
+            }
+            if to != past {
+                if let Some(event) = points[to - 1].event {
+                    changes.push((event, false, press.input));
+                }
+            }
         }
     }
+    // Releases first and in reverse, so modifiers come up last.
+    changes.reverse();
+    changes.sort_by_key(|&(after, down, _)| (after, down));
+    for same in changes.chunk_by_mut(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        if same[0].1 {
+            same.reverse();
+        }
+    }
+    let mut merged = Vec::with_capacity(out.events.len() + changes.len());
+    let mut changes = changes.into_iter().peekable();
+    for (i, e) in out.events.iter().enumerate() {
+        if !doomed[i] {
+            merged.push(*e);
+        }
+        while let Some((_, down, input)) = changes.next_if(|change| change.0 == i) {
+            merged.push(TimedEvent {
+                t: e.t,
+                event: input.event(down),
+            });
+        }
+    }
+    // The gap takes the same time, even at the end with its release gone.
+    let duration = recording.duration_us();
+    if merged.last().is_none_or(|e| e.t < duration) {
+        merged.push(TimedEvent {
+            t: duration,
+            event: InputEvent::END_MARKER,
+        });
+    }
+    out.events = merged;
     out
 }
 
@@ -434,35 +573,75 @@ struct Pen {
 }
 
 impl Pen {
-    fn travel(&mut self, out: &mut Recording, from: (f64, f64), to: (f64, f64)) {
-        let interval = MOTION_INTERVAL_US as f64 / 1e6;
-        let length = (to.0 - from.0).hypot(to.1 - from.1);
-        let steps = (length / (self.speed * interval)).ceil().max(1.0) as u64;
-        for i in 1..=steps {
-            let f = i as f64 / steps as f64;
-            let target = (
-                (from.0 + (to.0 - from.0) * f).round() as i64,
-                (from.1 + (to.1 - from.1) * f).round() as i64,
-            );
-            self.t += MOTION_INTERVAL_US;
-            if target == self.sent {
-                continue;
+    /// Follows a line through `points`. It's timed by the distance along the whole
+    /// line, as timing each short piece alone made every pen the same speed.
+    fn travel(&mut self, out: &mut Recording, points: &[(f64, f64)]) {
+        let per_event = self.speed * MOTION_INTERVAL_US as f64 / 1e6;
+        let corners = without_needless_points(points, per_event);
+        let began = self.t;
+        let mut gone = 0.0;
+        for piece in corners.windows(2) {
+            let (from, to) = (piece[0], piece[1]);
+            let length = (to.0 - from.0).hypot(to.1 - from.1);
+            let steps = (length / per_event).ceil().max(1.0) as u64;
+            for i in 1..=steps {
+                let f = i as f64 / steps as f64;
+                let target = (
+                    (from.0 + (to.0 - from.0) * f).round() as i64,
+                    (from.1 + (to.1 - from.1) * f).round() as i64,
+                );
+                let due = began + ((gone + length * f) / self.speed * 1e6).round() as u64;
+                self.t = due.max(self.t + 1);
+                if target == self.sent {
+                    continue;
+                }
+                let event = if self.absolute {
+                    InputEvent::MoveAbs {
+                        x: target.0 as i32,
+                        y: target.1 as i32,
+                    }
+                } else {
+                    InputEvent::MoveRel {
+                        dx: (target.0 - self.sent.0) as i32,
+                        dy: (target.1 - self.sent.1) as i32,
+                    }
+                };
+                self.sent = target;
+                out.events.push(TimedEvent { t: self.t, event });
             }
-            let event = if self.absolute {
-                InputEvent::MoveAbs {
-                    x: target.0 as i32,
-                    y: target.1 as i32,
-                }
-            } else {
-                InputEvent::MoveRel {
-                    dx: (target.0 - self.sent.0) as i32,
-                    dy: (target.1 - self.sent.1) as i32,
-                }
-            };
-            self.sent = target;
-            out.events.push(TimedEvent { t: self.t, event });
+            gone += length;
         }
     }
+}
+
+/// Drops points that a straight move of one event passes within half a count
+/// of, so a fast pen doesn't send an event for each point the pointer drew.
+fn without_needless_points(points: &[(f64, f64)], per_event: f64) -> Vec<(f64, f64)> {
+    let Some(&first) = points.first() else {
+        return Vec::new();
+    };
+    let mut kept = vec![first];
+    let mut from = 0;
+    for i in 2..points.len() {
+        let (a, b) = (points[from], points[i]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = dx.hypot(dy);
+        let straight = length > 0.0
+            && length <= per_event + 0.5
+            && points[from + 1..i].iter().all(|p| {
+                let along = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length;
+                let aside = ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / length;
+                aside <= 0.5 && (0.0..=length).contains(&along)
+            });
+        if !straight {
+            from = i - 1;
+            kept.push(points[from]);
+        }
+    }
+    if points.len() > 1 {
+        kept.push(points[points.len() - 1]);
+    }
+    kept
 }
 
 /// Draws a new line at the end of a script, as with a pen: the mouse travels to
@@ -495,8 +674,19 @@ pub fn append_stroke(
         speed: speed.max(1.0),
         absolute,
     };
+    // Whatever's still held would draw on the way.
+    let held: Vec<Input> = presses(&out)
+        .into_iter()
+        .filter(|p| p.up.is_none() && matches!(p.input, Input::Button(_)))
+        .map(|p| p.input)
+        .collect();
+    out.events
+        .extend(held.into_iter().rev().map(|input| TimedEvent {
+            t: pen.t,
+            event: input.event(false),
+        }));
     match at {
-        Some(at) => pen.travel(&mut out, at, first),
+        Some(at) => pen.travel(&mut out, &[at, first]),
         // An absolute script with no motion yet begins by going to the line.
         None => out.events.push(TimedEvent {
             t: pen.t,
@@ -513,9 +703,7 @@ pub fn append_stroke(
             event: InputEvent::Button { button, down: true },
         });
     }
-    for w in stroke.windows(2) {
-        pen.travel(&mut out, w[0], w[1]);
-    }
+    pen.travel(&mut out, stroke);
     if let Some(button) = button {
         pen.t += MOTION_INTERVAL_US;
         out.events.push(TimedEvent {
@@ -539,40 +727,63 @@ pub fn split_segment(
     fraction: f64,
 ) -> Option<(Recording, usize)> {
     let points = path(recording, absolute);
-    let (a, b) = (*points.get(segment)?, *points.get(segment + 1)?);
-    let b_event = b.event?;
-    let f = fraction.clamp(0.0, 1.0);
-    let t = a.t + ((b.t - a.t) as f64 * f) as u64;
-    let (x, y) = (
-        (a.x + (b.x - a.x) * f).round(),
-        (a.y + (b.y - a.y) * f).round(),
-    );
-    let mut out = recording.clone();
-    let first = if absolute {
-        InputEvent::MoveAbs {
-            x: x as i32,
-            y: y as i32,
-        }
-    } else {
-        out.events[b_event].event = InputEvent::MoveRel {
-            dx: (b.x - x) as i32,
-            dy: (b.y - y) as i32,
-        };
-        InputEvent::MoveRel {
-            dx: (x - a.x) as i32,
-            dy: (y - a.y) as i32,
-        }
-    };
-    // Just before the point it leads to, so events in between keep their order.
-    out.events.insert(
-        b_event,
-        TimedEvent {
-            t: t.min(b.t)
-                .max(out.events.get(b_event.wrapping_sub(1)).map_or(0, |e| e.t)),
-            event: first,
-        },
-    );
+    points.get(segment + 1)?.event?;
+    let out = split_segments(recording, absolute, &[(segment, fraction)]);
     Some((out, segment + 1))
+}
+
+/// [`split_segment`] at several places at once, given in order along the path.
+pub fn split_segments(recording: &Recording, absolute: bool, at: &[(usize, f64)]) -> Recording {
+    // The other stream would no longer match, and would crowd the new points.
+    let mut recording = recording.clone();
+    retain_stream(&mut recording, absolute);
+    let points = path(&recording, absolute);
+    let mut events = Vec::with_capacity(recording.events.len() + at.len());
+    let mut copied = 0;
+    for group in at.chunk_by(|a, b| a.0 == b.0) {
+        let segment = group[0].0;
+        let (Some(&a), Some(&b)) = (points.get(segment), points.get(segment + 1)) else {
+            continue;
+        };
+        let Some(into) = b.event else { continue };
+        events.extend_from_slice(&recording.events[copied..into]);
+        let (mut x, mut y) = (a.x, a.y);
+        // After anything that happens on the way, which keeps its place.
+        let since = events.last().map_or(a.t, |e: &TimedEvent| e.t.max(a.t));
+        for &(_, fraction) in group {
+            let f = fraction.clamp(0.0, 1.0);
+            let t = since + (b.t.saturating_sub(since) as f64 * f) as u64;
+            let (to_x, to_y) = (
+                (a.x + (b.x - a.x) * f).round(),
+                (a.y + (b.y - a.y) * f).round(),
+            );
+            let event = if absolute {
+                InputEvent::MoveAbs {
+                    x: to_x as i32,
+                    y: to_y as i32,
+                }
+            } else {
+                InputEvent::MoveRel {
+                    dx: (to_x - x) as i32,
+                    dy: (to_y - y) as i32,
+                }
+            };
+            events.push(TimedEvent { t, event });
+            (x, y) = (to_x, to_y);
+        }
+        let mut end = recording.events[into];
+        if !absolute {
+            end.event = InputEvent::MoveRel {
+                dx: (b.x - x) as i32,
+                dy: (b.y - y) as i32,
+            };
+        }
+        events.push(end);
+        copied = into + 1;
+    }
+    events.extend_from_slice(&recording.events[copied..]);
+    recording.events = events;
+    recording
 }
 
 /// Moves a key, button or wheel event in time. A press can't pass the other end
@@ -583,6 +794,7 @@ pub fn move_event(recording: &Recording, index: usize, t: u64) -> (Recording, us
         return (out, index);
     };
     let mut t = t;
+    let from = event.t;
     if let Some((input, _)) = Input::of(&event.event) {
         let same = |e: &TimedEvent| Input::of(&e.event).is_some_and(|(i, _)| i == input);
         let before = out.events[..index]
@@ -594,15 +806,32 @@ pub fn move_event(recording: &Recording, index: usize, t: u64) -> (Recording, us
             .iter()
             .find(|e| same(e))
             .map(|e| e.t);
+        // Where it already is is always allowed, as an instant press has no room.
         if let Some(before) = before {
-            t = t.max(before + 1);
+            t = t.max((before + 1).min(from));
         }
         if let Some(after) = after {
-            t = t.min(after.saturating_sub(1));
+            t = t.min(after.saturating_sub(1).max(from));
         }
     }
+    if t == from {
+        return (out, index);
+    }
     let moved = out.events.remove(index);
-    let at = out.events.partition_point(|e| e.t <= t);
+    // Moving later it lands after that moment's motion, and otherwise never
+    // changes places with what it only meets.
+    let (low, high) = (
+        out.events.partition_point(|e| e.t < t),
+        out.events.partition_point(|e| e.t <= t),
+    );
+    let at = if t < from {
+        high
+    } else {
+        out.events[low..high]
+            .iter()
+            .rposition(|e| e.event.is_motion())
+            .map_or(low, |i| low + i + 1)
+    };
     out.events.insert(
         at,
         TimedEvent {
@@ -1152,5 +1381,327 @@ mod tests {
         assert_eq!(out.events[0].event, InputEvent::MoveAbs { x: 50, y: 60 });
         let p = path(&out, true);
         assert_eq!((p[p.len() - 1].x, p[p.len() - 1].y), (70.0, 60.0));
+    }
+
+    fn timed(mut events: Vec<(u64, InputEvent)>) -> Recording {
+        events.sort_by_key(|e| e.0);
+        Recording {
+            header: crate::recording::Header::new(false),
+            events: events
+                .into_iter()
+                .map(|(t, event)| TimedEvent { t, event })
+                .collect(),
+        }
+    }
+
+    fn pressed(button: MouseButton, down: bool) -> InputEvent {
+        InputEvent::Button { button, down }
+    }
+
+    fn steps_right(count: u64) -> Vec<(u64, InputEvent)> {
+        (1..=count)
+            .map(|i| (i * 10_000, InputEvent::MoveRel { dx: 5, dy: 0 }))
+            .collect()
+    }
+
+    #[test]
+    fn erasing_across_overlapping_buttons_keeps_the_path_and_pairs() {
+        use MouseButton::{Left, Right};
+        for (right_up, left_up) in [
+            (41_000, 71_000),
+            (91_000, 71_000),
+            (41_000, 115_000),
+            (115_000, 118_000),
+        ] {
+            let mut e = steps_right(12);
+            e.extend([
+                (15_000, pressed(Left, true)),
+                (21_000, pressed(Right, true)),
+                (right_up, pressed(Right, false)),
+                (left_up, pressed(Left, false)),
+            ]);
+            let out = erase_range(&timed(e), false, 1, 10);
+            assert_eq!(
+                path(&out, false).last().unwrap().x,
+                60.0,
+                "the path keeps its end"
+            );
+            let mut held = Vec::new();
+            for x in &out.events {
+                if let InputEvent::Button { button, down } = x.event {
+                    assert_ne!(held.contains(&button), down, "unpaired {button:?}");
+                    held.retain(|b| *b != button);
+                    if down {
+                        held.push(button);
+                    }
+                }
+            }
+            assert!(held.is_empty());
+            assert!(
+                held_at(&presses(&out), 50_000).is_empty(),
+                "up across the gap"
+            );
+        }
+    }
+
+    #[test]
+    fn erasing_inside_an_unfinished_press_presses_again_after() {
+        let mut e = steps_right(10);
+        e.push((1_000, pressed(MouseButton::Left, true)));
+        let out = erase_range(&timed(e), false, 3, 5);
+        assert!(held_at(&presses(&out), 40_000).is_empty());
+        assert_eq!(
+            held_at(&presses(&out), 90_000),
+            [Input::Button(MouseButton::Left)]
+        );
+    }
+
+    /// The x spans drawn with the button held, in the order the events play.
+    fn drawn(r: &Recording, absolute: bool) -> Vec<(i32, i32)> {
+        let (mut x, mut held, mut out) = (0, false, Vec::new());
+        for e in &r.events {
+            let to = match e.event {
+                InputEvent::Button { down, .. } => {
+                    held = down;
+                    x
+                }
+                InputEvent::MoveRel { dx, .. } if !absolute => x + dx,
+                InputEvent::MoveAbs { x: to, .. } if absolute => to,
+                _ => x,
+            };
+            if held && to != x {
+                out.push((x, to));
+            }
+            x = to;
+        }
+        out
+    }
+
+    #[test]
+    fn erasing_the_start_of_a_drag_leaves_no_press_there() {
+        let mut e = vec![
+            (8_000, InputEvent::MoveRel { dx: 100, dy: 0 }),
+            (500_000, pressed(MouseButton::Left, true)),
+        ];
+        e.extend((1..=4).map(|i| (500_000 + i * 8000, InputEvent::MoveRel { dx: 60, dy: 0 })));
+        e.push((540_000, pressed(MouseButton::Left, false)));
+        let r = split_segments(&timed(e), false, &[(0, 0.8), (1, 1.0 / 3.0)]);
+        let out = erase_range(&r, false, 1, 3);
+        assert_eq!(drawn(&out, false).first(), Some(&(120, 160)));
+    }
+
+    #[test]
+    fn erasing_works_whatever_shares_the_moment() {
+        // Windows records both kinds of movement, in either order.
+        for (absolute, other_first, gap) in [
+            (false, true, 50),
+            (false, true, 0),
+            (true, true, 50),
+            (true, true, 0),
+            (true, false, 9),
+        ] {
+            let left = MouseButton::Left;
+            let mut e = vec![
+                (0, InputEvent::MoveAbs { x: 0, y: 0 }),
+                (1000, pressed(left, true)),
+            ];
+            for i in 1..=4 {
+                let rel = InputEvent::MoveRel { dx: 50, dy: 0 };
+                let abs = InputEvent::MoveAbs {
+                    x: i as i32 * 50,
+                    y: 0,
+                };
+                let (this, other) = if absolute { (abs, rel) } else { (rel, abs) };
+                let (a, b) = if other_first {
+                    (other, this)
+                } else {
+                    (this, other)
+                };
+                e.extend([(i * 8000, a), (i * 8000 + gap, b)]);
+            }
+            e.push((40_000, pressed(left, false)));
+            let first = if absolute { 1 } else { 2 };
+            let r = split_segments(&timed(e), absolute, &[(first, 0.2), (first, 0.8)]);
+            let out = erase_range(&r, absolute, first + 1, first + 2);
+            let spans = drawn(&out, absolute);
+            let under = if absolute { 75 } else { 125 };
+            assert!(
+                !spans.iter().any(|&(a, b)| a < under && under < b),
+                "{gap} {spans:?}"
+            );
+            let length: i32 = spans.iter().map(|(a, b)| b - a).sum();
+            assert_eq!(length, 200 - 30, "only the gap is lifted: {spans:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_left_of_a_press_that_goes_nowhere_is_no_click() {
+        let left = MouseButton::Left;
+        let at = |x| InputEvent::MoveAbs { x, y: 0 };
+        let e = vec![
+            (0, at(100)),
+            (10_000, pressed(left, true)),
+            (20_000, at(200)),
+            (30_000, at(300)),
+            (40_000, at(300)),
+            (50_000, pressed(left, false)),
+        ];
+        let out = erase_range(&timed(e), true, 0, 2);
+        assert!(presses(&out).is_empty(), "{:?}", out.events);
+    }
+
+    #[test]
+    fn the_pen_keeps_its_speed_on_freehand_strokes() {
+        let stroke: Vec<(f64, f64)> = (0..=300).map(|i| (f64::from(i) * 2.0, 0.0)).collect();
+        for (speed, expected) in [(500.0, 1_200_000u64), (5000.0, 120_000)] {
+            let out = append_stroke(&timed(vec![]), false, &stroke, speed, None);
+            let took = out.duration_us();
+            assert!(took.abs_diff(expected) <= 30_000, "{speed}: {took}");
+            assert_eq!(path(&out, false).last().unwrap().x, 600.0);
+        }
+    }
+
+    #[test]
+    fn the_pen_doesnt_draw_on_its_way_to_a_new_line() {
+        let r = timed(vec![
+            (1_000, pressed(MouseButton::Left, true)),
+            (8_000, InputEvent::MoveRel { dx: 4, dy: 0 }),
+        ]);
+        let line = [(100.0, 100.0), (150.0, 100.0)];
+        let out = append_stroke(&r, false, &line, 500.0, Some(MouseButton::Left));
+        assert!(
+            held_at(&presses(&out), 100_000).is_empty(),
+            "travels with it up"
+        );
+        assert_eq!(presses(&out).len(), 2);
+    }
+
+    #[test]
+    fn moving_an_event_nowhere_changes_nothing_and_chords_keep_order() {
+        let key = |n, down| InputEvent::Key {
+            key: Key::from_name(n).unwrap(),
+            down,
+        };
+        let chord = timed(vec![
+            (1_000, key("ControlLeft", true)),
+            (1_000, key("KeyT", true)),
+            (5_000, key("KeyT", false)),
+            (5_000, key("ControlLeft", false)),
+        ]);
+        for i in 0..chord.events.len() {
+            let (out, at) = move_event(&chord, i, chord.events[i].t);
+            assert_eq!((out, at), (chord.clone(), i), "event {i}");
+        }
+        let instant = timed(vec![
+            (1_000, key("KeyT", true)),
+            (1_000, key("KeyT", false)),
+        ]);
+        let (out, _) = move_event(&instant, 0, 1_000);
+        assert_eq!(out, instant, "never up before it's down");
+    }
+
+    #[test]
+    fn erasing_all_that_a_press_draws_leaves_no_click() {
+        for finished in [true, false] {
+            let mut e = steps_right(12);
+            e.push((15_000, pressed(MouseButton::Left, true)));
+            if finished {
+                e.push((125_000, pressed(MouseButton::Left, false)));
+            }
+            let out = erase_range(&timed(e), false, 1, 12);
+            assert!(presses(&out).is_empty(), "{:?}", presses(&out));
+        }
+    }
+
+    #[test]
+    fn erasing_at_the_end_keeps_the_scripts_length() {
+        let mut e = steps_right(12);
+        e.push((15_000, pressed(MouseButton::Left, true)));
+        e.push((400_000, pressed(MouseButton::Left, false)));
+        let r = timed(e);
+        assert_eq!(erase_range(&r, false, 1, 12).duration_us(), 400_000);
+    }
+
+    /// The whole-path rewrite drag_path used before it only rewrote the window.
+    fn drag_path_whole(
+        r: &Recording,
+        absolute: bool,
+        point: usize,
+        dx: f64,
+        dy: f64,
+        reach: usize,
+    ) -> Recording {
+        let points = path(r, absolute);
+        if points.get(point).is_none_or(|p| p.event.is_none()) {
+            return r.clone();
+        }
+        let reach = reach.max(1) as f64;
+        let moved: Vec<(f64, f64)> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let distance = i.abs_diff(point) as f64;
+                if distance >= reach {
+                    return (p.x, p.y);
+                }
+                let weight = 0.5 * (1.0 + (std::f64::consts::PI * distance / reach).cos());
+                (p.x + dx * weight, p.y + dy * weight)
+            })
+            .collect();
+        rewrite_path(r, absolute, &points, &moved)
+    }
+
+    #[test]
+    fn bending_only_the_window_matches_rewriting_the_whole_path() {
+        let mut seed = 5u64;
+        let mut next = |below: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below.max(1)
+        };
+        for _ in 0..3_000 {
+            let absolute = next(2) == 0;
+            let n = 1 + next(60);
+            let events = (0..n)
+                .map(|i| TimedEvent {
+                    t: i * 1_000,
+                    event: match (absolute, next(5)) {
+                        (_, 0) => InputEvent::Button {
+                            button: crate::event::MouseButton::Left,
+                            down: i % 2 == 0,
+                        },
+                        (true, _) => InputEvent::MoveAbs {
+                            x: next(400) as i32,
+                            y: next(400) as i32,
+                        },
+                        (false, 1) => InputEvent::MoveAbs { x: 3, y: 3 },
+                        (false, _) => InputEvent::MoveRel {
+                            dx: next(7) as i32 - 3,
+                            dy: next(7) as i32 - 3,
+                        },
+                    },
+                })
+                .collect();
+            let r = Recording {
+                header: Header::new(false),
+                events,
+            };
+            let points = path(&r, absolute);
+            let point = next(points.len() as u64 + 1) as usize;
+            let (dx, dy) = (next(41) as f64 - 20.0 + 0.3, next(41) as f64 - 20.0);
+            let reach = next(12) as usize;
+            let whole = drag_path_whole(&r, absolute, point, dx, dy, reach);
+            let bent = drag_path_on(&r, absolute, &points, point, dx, dy, reach);
+            assert_eq!(bent.recording, whole);
+            if let Some(m) = bent.moved {
+                // Patching the points gives the path of what it made.
+                let mut patched = points.clone();
+                for (i, at) in m.window.zip(m.to) {
+                    (patched[i].x, patched[i].y) = at;
+                }
+                assert_eq!(patched, path(&whole, absolute));
+            }
+        }
     }
 }

@@ -154,9 +154,9 @@ fn thin(mask: &mut Mask) {
                 }
                 let (p2, p4, p6, p8) = (n[0], n[2], n[4], n[6]);
                 let ok = if pass == 0 {
-                    !(p2 && p4 && p6) && !(p4 && p6 && p8)
+                    !(p4 && p6 && (p2 || p8))
                 } else {
-                    !(p2 && p4 && p8) && !(p2 && p6 && p8)
+                    !(p2 && p8 && (p4 || p6))
                 };
                 if ok {
                     doomed.push((x, y));
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn separate_lines_are_separate_and_in_a_short_order() {
         let s = strokes_of(&png_of(300, 100, |x, y| {
-            (y == 50 && (200..280).contains(&x)) || (y == 50 && (10..90).contains(&x))
+            y == 50 && ((10..90).contains(&x) || (200..280).contains(&x))
         }));
         assert_eq!(s.len(), 2);
         assert!(s[0][0].0 < 100, "starts with the nearer line");

@@ -1,14 +1,20 @@
 //! The main window.
 
 use crate::amend_view::{Action, AmendView, OverlayMode, Pointer, PointerTracker, Surface, Tool};
+use crate::monitor;
+use crate::pacing::{self, Pacer};
+use crate::preview::{analyse, describe_net, path_ui, Analysis};
 use crate::scene::Scene;
-use crate::steps::{steps_ui, templates};
+use crate::steps::steps_ui;
+use crate::templates_view::{
+    self, preview_window, save_window, template_menu, Pick, Preview, PreviewAnswer, SaveAnswer,
+    SaveForm,
+};
 use crate::theme::{self, AMBER, GREEN, RED};
-use crate::timeline::{analyse, describe_net, path_ui, timeline_ui, Analysis, Trim};
 use crate::worker::{Command, Shared, Worker};
 use anyhow::Context as _;
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Vec2};
-use follow_app::controller::Activity;
+use follow_app::controller::{Activity, HubState};
 use follow_backend::{NativeOverlay, OverlayEvent};
 use follow_core::amend::Smoothing;
 use follow_core::event::MouseButton;
@@ -21,8 +27,13 @@ use follow_core::preset::{
     Resume, ScheduleConfig, Theme,
 };
 use follow_core::recording::{Header, Recording};
+use follow_core::screens::{Area, MonitorView, Screens, ViewSettings};
 use follow_core::trace::{Placement, TraceOptions};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// How often it's checked whether monitors have been plugged in or changed.
+const MONITORS_EVERY: Duration = Duration::from_secs(2);
 
 /// Redraws of the on-screen overlay per second, at most, while it's changing.
 const OVERLAY_FPS: u64 = 30;
@@ -33,7 +44,6 @@ enum Tab {
     Playback,
     Steps,
     Chain,
-    Trim,
 }
 
 /// The selected preset, being edited. Valid changes save themselves.
@@ -44,7 +54,54 @@ struct Editing {
     error: Option<String>,
     analysis: Option<Analysis>,
     preview_error: Option<String>,
-    trim: Trim,
+    history: MathHistory,
+}
+
+/// What Undo in Math steps puts back: the steps, mode and calibration.
+type MathState = (Vec<follow_core::math::Step>, MouseMode, Option<f64>);
+
+fn math_state(p: &Preset) -> MathState {
+    (p.steps.clone(), p.mouse_mode, p.units_per_degree)
+}
+
+/// Undo for Math steps: one entry per gesture, taken once nothing's held or
+/// being typed into.
+#[derive(Default)]
+struct MathHistory {
+    undo: Vec<MathState>,
+    redo: Vec<MathState>,
+    settled: Option<MathState>,
+}
+
+impl MathHistory {
+    /// Makes whatever changed since the last gesture an undo of its own.
+    fn settle(&mut self, draft: &Preset) {
+        let now = math_state(draft);
+        match self.settled.replace(now.clone()) {
+            Some(before) if before != now => {
+                self.undo.push(before);
+                self.redo.clear();
+                if self.undo.len() > 100 {
+                    self.undo.remove(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, draft: &mut Preset, back: bool) {
+        self.settle(draft);
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        if let Some(state) = from.pop() {
+            to.push(math_state(draft));
+            (draft.steps, draft.mouse_mode, draft.units_per_degree) = state.clone();
+            self.settled = Some(state);
+        }
+    }
 }
 
 /// What a preset plays, for the badge beside its name.
@@ -87,10 +144,34 @@ enum HotkeySlot {
     Panic,
 }
 
-/// Something waiting for unsaved amendments to be dealt with first.
-enum Pending {
-    Select(String),
+/// Something that would lose or overwrite unsaved edits, so waits until they've
+/// been dealt with. Anything new that switches preset, or replaces its script,
+/// belongs here and starts with [`App::ask_first`].
+#[derive(Clone, Debug)]
+enum Next {
+    Open(String),
+    /// Opens a preset in the Editor.
+    Edit(String),
+    New,
+    Duplicate(String),
+    Merge(Vec<String>),
+    Chain(Vec<String>),
+    Import,
+    FromImage,
+    RemoveJitter(String, Smoothing),
+    ToMath(String, Style),
+    Record(String),
+    /// Adds a template's steps to the open preset, with a calibration for turns.
+    AddTemplate(Box<follow_core::templates::Template>, Option<f64>),
     Close,
+}
+
+/// An answer to "Unsaved changes".
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    Save,
+    DontSave,
+    Cancel,
 }
 
 pub struct App {
@@ -108,6 +189,8 @@ pub struct App {
     renaming: Option<(String, String)>,
     focus_rename: bool,
     confirm_delete: Option<Vec<String>>,
+    /// Chains that use what's being deleted, for the group they were found for.
+    delete_users: Option<(Vec<String>, Vec<String>)>,
     settings_open: bool,
     listening: Option<HotkeySlot>,
     settings_error: Option<String>,
@@ -119,7 +202,10 @@ pub struct App {
     amend: Option<AmendView>,
     /// What the amend view was last loaded from.
     amend_source: Option<(String, Preset, Option<std::time::SystemTime>)>,
-    pending: Option<Pending>,
+    /// What's waiting on the answer to "Unsaved changes".
+    pending: Option<Next>,
+    /// Why the last Save from that question failed.
+    unsaved_error: Option<String>,
     overlay: OverlayMode,
     overlay_presses_seen: u64,
     /// The overlay window on systems that have one. Elsewhere, egui draws it.
@@ -131,6 +217,28 @@ pub struct App {
     native_drawn_at: Option<Instant>,
     image_form: Option<ImageForm>,
     press_tool_next: bool,
+    /// What in this window can still be clicked while the overlay has the mouse.
+    clickable: Vec<egui::Rect>,
+    /// The preset list was clicked last, so Del is for presets.
+    list_focused: bool,
+    /// A template being looked at before it's added.
+    template_preview: Option<Preview>,
+    save_template: Option<SaveForm>,
+    /// "Manage templates…", kept while closed so its undo lasts the session.
+    manager: crate::manager::Manager,
+    manager_open: bool,
+    hub_view: crate::hub_view::HubView,
+    view_settings: ViewSettings,
+    /// The monitor settings as they're typed, which may not be valid yet.
+    monitor_draft: MonitorView,
+    monitors: Vec<Area>,
+    /// The monitor's size, where only that is known.
+    monitor_size: Option<(i32, i32)>,
+    monitors_checked: Option<Instant>,
+    /// Where each relative script's assumed to start. Only for this session.
+    starts: HashMap<String, (f64, f64)>,
+    /// Spaces frames out, only when there's no GPU.
+    pacer: Option<Pacer>,
 }
 
 /// The "From image" dialog.
@@ -205,7 +313,43 @@ impl App {
             Duration::from_secs(config.timers.record_countdown_secs),
             cc.egui_ctx.clone(),
         );
-        let mut app = App {
+        let mut app = Self::with_parts(store, config, worker, message);
+        if cc.gl.as_ref().is_some_and(|gl| {
+            use eframe::glow::HasContext as _;
+            // SAFETY: reads a string from the context eframe has just made current.
+            pacing::is_software(&unsafe { gl.get_parameter_string(eframe::glow::RENDERER) })
+        }) {
+            app.pacer = Some(Pacer::new());
+        }
+        app.refresh_names();
+        if let Some((first, _)) = app.names.first().cloned() {
+            app.select(&first);
+        }
+        app
+    }
+
+    fn with_parts(
+        store: PresetStore,
+        config: Config,
+        worker: Worker,
+        message: Option<String>,
+    ) -> Self {
+        let hotkeys = config.hotkeys();
+        let mut message = message;
+        let view_settings = store.view_settings().unwrap_or_else(|e| {
+            message = Some(format!(
+                "{e:#}. Showing the monitor with the default settings."
+            ));
+            ViewSettings::default()
+        });
+        App {
+            monitor_draft: view_settings.monitor.clone(),
+            view_settings,
+            monitors: Vec::new(),
+            monitor_size: None,
+            monitors_checked: None,
+            starts: HashMap::new(),
+            pacer: None,
             store,
             config,
             hotkeys,
@@ -218,6 +362,7 @@ impl App {
             renaming: None,
             focus_rename: false,
             confirm_delete: None,
+            delete_users: None,
             settings_open: false,
             listening: None,
             settings_error: None,
@@ -229,6 +374,7 @@ impl App {
             amend: None,
             amend_source: None,
             pending: None,
+            unsaved_error: None,
             overlay: OverlayMode::Off,
             overlay_presses_seen: 0,
             native: None,
@@ -239,12 +385,14 @@ impl App {
             native_drawn_at: None,
             image_form: None,
             press_tool_next: false,
-        };
-        app.refresh_names();
-        if let Some((first, _)) = app.names.first().cloned() {
-            app.select(&first);
+            list_focused: false,
+            template_preview: None,
+            save_template: None,
+            manager: crate::manager::Manager::new(),
+            hub_view: crate::hub_view::HubView::default(),
+            manager_open: false,
+            clickable: Vec::new(),
         }
-        app
     }
 
     fn kind_of(&self, name: &str) -> Kind {
@@ -281,21 +429,144 @@ impl App {
         }
     }
 
-    /// Opens a preset, first asking about any unsaved amendments.
-    fn request_select(&mut self, name: &str) {
-        if self.amend.as_ref().is_some_and(|a| a.is_dirty()) {
-            self.pending = Some(Pending::Select(name.to_string()));
+    fn is_editing(&self, name: &str) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.name == name)
+    }
+
+    fn has_unsaved(&self) -> bool {
+        self.has_unsaved_edits() || self.has_unsaved_settings()
+    }
+
+    fn has_unsaved_edits(&self) -> bool {
+        self.amend.as_ref().is_some_and(|a| a.is_dirty())
+    }
+
+    /// Settings and steps save as they change, so these are ones that couldn't,
+    /// such as a half-typed duration.
+    fn has_unsaved_settings(&self) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.draft != e.saved)
+    }
+
+    /// Does something straight away, or once unsaved edits have been dealt with
+    /// if it would lose them.
+    fn ask_first(&mut self, next: Next) {
+        // So that only what can't save is asked about.
+        self.save_changes();
+        let at_risk = match &next {
+            // Acting on the open preset keeps its edits. Another one replaces them.
+            Next::Open(name)
+            | Next::Edit(name)
+            | Next::RemoveJitter(name, _)
+            | Next::ToMath(name, _) => !self.is_editing(name),
+            // Only a recording over the open preset would overwrite them.
+            Next::Record(name) => self.is_editing(name),
+            _ => true,
+        };
+        let unsaved = match &next {
+            // This keeps the preset open, so only its drawing is at risk.
+            Next::Record(_) => self.has_unsaved_edits(),
+            _ => self.has_unsaved(),
+        };
+        if at_risk && unsaved {
+            self.pending = Some(next);
+            self.unsaved_error = None;
         } else {
-            self.select(name);
+            self.carry_out(next);
         }
     }
 
-    fn select(&mut self, name: &str) {
-        self.amend = None;
-        self.amend_source = None;
+    fn answer(&mut self, answer: Answer, ctx: &egui::Context) {
+        let Some(next) = self.pending.clone() else {
+            return;
+        };
+        match answer {
+            Answer::Cancel => {
+                self.pending = None;
+                self.unsaved_error = None;
+                return;
+            }
+            Answer::Save => {
+                if let Err(why) = self.save_unsaved() {
+                    self.unsaved_error = Some(why);
+                    return;
+                }
+            }
+            Answer::DontSave => match next {
+                // It acts on the open preset's file, so starts from what's saved.
+                Next::Record(_) => {
+                    if let Some(view) = &mut self.amend {
+                        view.revert();
+                    }
+                }
+                Next::Close => {
+                    self.amend = None;
+                    if let Some(e) = &mut self.editing {
+                        e.draft = e.saved.clone();
+                    }
+                }
+                // The rest let go of the edits only once they've worked.
+                _ => {}
+            },
+        }
+        self.pending = None;
+        self.unsaved_error = None;
+        match next {
+            Next::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            next => self.carry_out(next),
+        }
+    }
+
+    fn carry_out(&mut self, next: Next) {
+        match next {
+            Next::Open(name) => {
+                self.open(&name);
+            }
+            Next::Edit(name) => {
+                if self.open(&name) {
+                    self.tab = Tab::Editor;
+                }
+            }
+            Next::New => self.new_preset(),
+            Next::Duplicate(name) => self.duplicate(&name),
+            Next::Merge(parts) => self.merge(&parts),
+            Next::Chain(parts) => self.chain_selected(&parts),
+            Next::Import => self.import(),
+            Next::FromImage => self.create_from_image(),
+            // Checked, as carrying on would change whichever preset was open.
+            Next::RemoveJitter(name, strength) => {
+                if self.is_editing(&name) || self.select(&name) {
+                    self.open_and_remove_jitter(strength);
+                }
+            }
+            Next::ToMath(name, style) => {
+                if self.is_editing(&name) || self.select(&name) {
+                    self.convert_to_math(style);
+                }
+            }
+            Next::Record(name) => self.worker.send(Command::Record(name)),
+            Next::AddTemplate(template, units) => self.add_template(&template, units),
+            // Closing needs the window, so `answer` does it.
+            Next::Close => {}
+        }
+    }
+
+    /// Opens a preset. The one that's open keeps any unsaved edits.
+    fn open(&mut self, name: &str) -> bool {
+        if self.is_editing(name) && self.has_unsaved() {
+            self.selection = vec![name.to_string()];
+            return true;
+        }
+        self.select(name)
+    }
+
+    /// Switches to a preset as it is on disk, returning whether it could. Unsaved
+    /// edits are dropped if it does, so get here through [`Self::ask_first`].
+    fn select(&mut self, name: &str) -> bool {
         self.selection = vec![name.to_string()];
         match self.store.load(name) {
             Ok(preset) => {
+                self.amend = None;
+                self.amend_source = None;
                 let mut editing = Editing {
                     name: name.to_string(),
                     draft: preset.clone(),
@@ -303,13 +574,17 @@ impl App {
                     error: None,
                     analysis: None,
                     preview_error: None,
-                    trim: Trim::default(),
+                    history: MathHistory::default(),
                 };
                 Self::refresh_preview(&self.store, &mut editing);
                 self.editing = Some(editing);
                 self.worker.send(Command::SetActive(Some(name.to_string())));
+                true
             }
-            Err(e) => self.message = Some(format!("{name}: {e:#}")),
+            Err(e) => {
+                self.message = Some(format!("{name}: {e:#}"));
+                false
+            }
         }
     }
 
@@ -333,11 +608,30 @@ impl App {
             return;
         };
         if e.draft == e.saved {
+            // Back to what's saved, as after an Undo: the preview may still
+            // show the error from before.
+            if e.error.take().is_some() || e.preview_error.is_some() {
+                Self::refresh_preview(&self.store, e);
+            }
             return;
         }
+        // A chain that leads back to itself can never play, so it isn't saved.
+        // Other problems, such as a part since deleted, are saved and shown.
+        let looped = || -> anyhow::Result<()> {
+            if e.draft.uses_chain() {
+                if let Err(err) = self.store.load_playable(&e.name, &e.draft) {
+                    let text = format!("{err:#}");
+                    if text.contains("chain loop") {
+                        anyhow::bail!(text);
+                    }
+                }
+            }
+            Ok(())
+        };
         match e
             .draft
             .validate()
+            .and_then(|()| looped())
             .and_then(|()| self.store.save(&e.name, &e.draft))
         {
             Ok(()) => {
@@ -385,14 +679,33 @@ impl App {
             return;
         }
         match self.store.rename(&old, &new) {
-            Ok(()) => {
-                self.refresh_names();
-                if self.editing.as_ref().is_some_and(|e| e.name == old) {
-                    self.select(&new);
-                }
-                self.selection = vec![new];
-            }
+            Ok(()) => self.follow_rename(&old, &new),
             Err(e) => self.message = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Keeps what's open in step with a rename on disk, rather than reloading it
+    /// and losing its edits.
+    fn follow_rename(&mut self, old: &str, new: &str) {
+        self.refresh_names();
+        self.selection = vec![new.to_string()];
+        let Some(e) = &mut self.editing else {
+            return;
+        };
+        // The store has updated chains on disk. An open one would save the old
+        // name back over that with its next change.
+        for item in e.draft.chain.iter_mut().chain(&mut e.saved.chain) {
+            if item.preset == old {
+                item.preset = new.to_string();
+            }
+        }
+        if e.name == old {
+            e.name = new.to_string();
+            if let Some(view) = &mut self.amend {
+                view.renamed(new);
+            }
+            self.amend_source = None;
+            self.worker.send(Command::SetActive(Some(new.to_string())));
         }
     }
 
@@ -554,7 +867,7 @@ impl App {
                 }
             }
         }
-        self.request_select(name);
+        self.ask_first(Next::Open(name.to_string()));
     }
 
     fn context_menu(&mut self, ui: &mut egui::Ui, name: &str, kind: Kind, busy: bool) {
@@ -572,16 +885,17 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| {
             if single {
                 if ui.button("Open").clicked() {
-                    self.request_select(name);
-                    self.tab = Tab::Editor;
+                    self.ask_first(Next::Edit(name.to_string()));
                     ui.close();
                 }
                 if ui.button("Play").clicked() {
+                    // The bar then shows how it went, not an old message.
+                    self.message = None;
                     self.worker.send(Command::Play(name.to_string()));
                     ui.close();
                 }
                 if ui.button("Record").clicked() {
-                    self.worker.send(Command::Record(name.to_string()));
+                    self.ask_first(Next::Record(name.to_string()));
                     ui.close();
                 }
                 ui.separator();
@@ -590,7 +904,15 @@ impl App {
                     ui.close();
                 }
                 if ui.button("Duplicate").clicked() {
-                    self.duplicate(name);
+                    self.ask_first(Next::Duplicate(name.to_string()));
+                    ui.close();
+                }
+                if ui
+                    .button("Assign a combination…")
+                    .on_hover_text("Plays it from any window, in the Hub")
+                    .clicked()
+                {
+                    self.hub_view.add_for(&self.store, &self.worker, name);
                     ui.close();
                 }
                 ui.menu_button("Merge with", |ui| {
@@ -609,7 +931,7 @@ impl App {
                             .on_hover_text("Makes one new recording: this, then that")
                             .clicked()
                         {
-                            self.merge(&[name.to_string(), other]);
+                            self.ask_first(Next::Merge(vec![name.to_string(), other]));
                             ui.close();
                         }
                     }
@@ -620,7 +942,7 @@ impl App {
                     .on_hover_text("Makes a new recording from these, in this order")
                     .clicked()
                 {
-                    self.merge(&group);
+                    self.ask_first(Next::Merge(group.clone()));
                     ui.close();
                 }
                 if ui
@@ -628,7 +950,7 @@ impl App {
                     .on_hover_text("Makes a preset that plays these in order, and follows later changes to them")
                     .clicked()
                 {
-                    self.chain_selected(&group);
+                    self.ask_first(Next::Chain(group.clone()));
                     ui.close();
                 }
             }
@@ -641,20 +963,18 @@ impl App {
                         ("Strong", Smoothing::Strong),
                     ] {
                         if ui.button(label).clicked() {
-                            self.open_and_remove_jitter(name, strength);
+                            self.ask_first(Next::RemoveJitter(name.to_string(), strength));
                             ui.close();
                         }
                     }
                 });
                 ui.menu_button("Convert to math", |ui| {
                     if ui.button("Straight lines").clicked() {
-                        self.request_select(name);
-                        self.convert_to_math(Style::Lines);
+                        self.ask_first(Next::ToMath(name.to_string(), Style::Lines));
                         ui.close();
                     }
                     if ui.button("Curves").clicked() {
-                        self.request_select(name);
-                        self.convert_to_math(Style::Curves);
+                        self.ask_first(Next::ToMath(name.to_string(), Style::Curves));
                         ui.close();
                     }
                 });
@@ -681,8 +1001,7 @@ impl App {
         });
     }
 
-    fn open_and_remove_jitter(&mut self, name: &str, strength: Smoothing) {
-        self.request_select(name);
+    fn open_and_remove_jitter(&mut self, strength: Smoothing) {
         self.tab = Tab::Editor;
         self.sync_amend();
         if let Some(view) = &mut self.amend {
@@ -706,7 +1025,7 @@ impl App {
                                     ui.close();
                                 }
                                 if ui.button("Import…").clicked() {
-                                    self.import();
+                                    self.ask_first(Next::Import);
                                     ui.close();
                                 }
                             });
@@ -714,7 +1033,7 @@ impl App {
                                 .on_hover_text("Ctrl+N")
                                 .clicked()
                             {
-                                self.new_preset();
+                                self.ask_first(Next::New);
                             }
                         });
                     });
@@ -787,6 +1106,9 @@ impl App {
         }
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+        if response.clicked() || response.secondary_clicked() {
+            self.list_focused = true;
+        }
         let selected = self.selection.iter().any(|n| n == name);
         let primary_row = self.editing.as_ref().is_some_and(|e| e.name == name);
         let visuals = ui.visuals().clone();
@@ -843,7 +1165,7 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context, shared: &Shared) {
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
             ui.add_space(8.0);
-            let can_run = shared.capture_error.is_none();
+            let can_run = shared.capture_error.is_none() && !shared.capture_waiting;
             let selected = self.editing.as_ref().map(|e| e.name.clone());
             let has_error = self.editing.as_ref().is_some_and(|e| e.error.is_some());
             ui.horizontal(|ui| {
@@ -855,6 +1177,7 @@ impl App {
                             .clicked()
                         {
                             if let Some(name) = &selected {
+                                self.message = None;
                                 self.worker.send(Command::Play(name.clone()));
                             }
                         }
@@ -870,7 +1193,7 @@ impl App {
                             .clicked()
                         {
                             if let Some(name) = &selected {
-                                self.worker.send(Command::Record(name.clone()));
+                                self.ask_first(Next::Record(name.clone()));
                             }
                         }
                     }
@@ -903,10 +1226,19 @@ impl App {
                 } else {
                     ui.label(RichText::new(text).color(colour).strong());
                 }
-                if self.amend.as_ref().is_some_and(|a| a.is_dirty()) {
+                if self.has_unsaved() {
                     ui.colored_label(AMBER, "Unsaved changes won't play until saved");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.overlay != OverlayMode::Off {
+                        let hide = ui
+                            .button("Hide overlay")
+                            .on_hover_text("Takes the drawing off the screen");
+                        self.clickable.push(hide.rect);
+                        if hide.clicked() {
+                            self.overlay = OverlayMode::Off;
+                        }
+                    }
                     if ui
                         .button("Settings")
                         .on_hover_text("Hotkeys, timers and appearance")
@@ -914,16 +1246,55 @@ impl App {
                     {
                         self.settings_open = true;
                     }
-                    ui.weak(format!(
-                        "{} record  ·  {} play  ·  {} panic",
+                    if ui
+                        .button("Hub")
+                        .on_hover_text("Combinations that play presets from any window (Ctrl+H)")
+                        .clicked()
+                    {
+                        self.hub_view.toggle(&self.store, &self.worker);
+                    }
+                    let hub = match shared.hub_state {
+                        HubState::On => "  ·  hub on",
+                        HubState::Elsewhere => "  ·  hub in the background",
+                        _ => "",
+                    };
+                    let hint = format!(
+                        "{} record  ·  {} play  ·  {} panic{hub}",
                         self.hotkeys.record, self.hotkeys.play_pause, self.hotkeys.panic
-                    ));
+                    );
+                    // Only where it fits: it's also in the buttons' tips.
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            hint.clone(),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x;
+                    if ui.available_width() > width + 8.0 {
+                        ui.weak(hint);
+                    }
                 });
             });
             ui.add_space(8.0);
+            if shared.capture_waiting {
+                ui.colored_label(
+                    AMBER,
+                    "Starting keyboard and mouse input. On Linux, approve it with your password when asked.",
+                );
+                ui.add_space(6.0);
+            }
             if let Some(error) = &shared.capture_error {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(RED, error);
+                    if ui
+                        .button("Retry")
+                        .on_hover_text("Tries again, asking for approval again where it's needed")
+                        .clicked()
+                    {
+                        self.worker.send(Command::RetryCapture);
+                    }
                     if ui.button("Check setup").clicked() {
                         // Only here, where capture has already failed: on Windows
                         // this check restarts capture.
@@ -940,13 +1311,22 @@ impl App {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let log = follow_app::recent_log();
+                // Long messages are cut short, so the buttons stay on screen.
+                let room = (ui.available_width() - 110.0).max(60.0);
+                let line = |ui: &mut egui::Ui, text: RichText, full: &str| {
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(full);
+                    });
+                };
                 if let Some(message) = self.message.clone() {
-                    ui.colored_label(AMBER, message);
+                    line(ui, RichText::new(&message).color(AMBER), &message);
                     if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                         self.message = None;
                     }
                 } else if let Some(last) = log.last() {
-                    ui.weak(last);
+                    line(ui, RichText::new(last).weak(), last);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = if self.log_open { "Hide log" } else { "Log" };
@@ -992,6 +1372,9 @@ impl App {
 
     fn central(&mut self, ctx: &egui::Context, busy: bool) {
         egui::CentralPanel::default().show(ctx, |ui| {
+            if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
+                self.list_focused = false;
+            }
             if self.editing.is_none() {
                 ui.add_space(90.0);
                 ui.vertical_centered(|ui| {
@@ -1000,7 +1383,7 @@ impl App {
                     ui.weak("Record what you do, or draw it, then replay it as often as you need.");
                     ui.add_space(14.0);
                     if primary(ui, true, "New preset").clicked() {
-                        self.new_preset();
+                        self.ask_first(Next::New);
                     }
                     ui.add_space(4.0);
                     if ui.button("From an image…").clicked() {
@@ -1014,7 +1397,6 @@ impl App {
                 self.tab_button(ui, Tab::Playback, "Playback");
                 self.tab_button(ui, Tab::Steps, "Math steps");
                 self.tab_button(ui, Tab::Chain, "Chain");
-                self.tab_button(ui, Tab::Trim, "Trim");
             });
             ui.add_space(6.0);
             ui.separator();
@@ -1023,32 +1405,226 @@ impl App {
                 return;
             }
             let names: Vec<String> = self.names.iter().map(|(n, _)| n.clone()).collect();
-            let store = &self.store;
+            let arrows = self.config.show_arrows;
+            let mut pick = None;
+            self.tab_body(ui, busy, &names, arrows, &mut pick);
+            if let Some(pick) = pick {
+                self.template_pick(pick);
+            }
+        });
+    }
+
+    fn tab_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        names: &[String],
+        arrows: bool,
+        pick: &mut Option<Pick>,
+    ) {
+        {
             let Some(e) = &mut self.editing else {
                 return;
             };
-            if let Some(error) = &e.error {
-                ui.colored_label(RED, format!("Not saved: {error}"));
-                ui.add_space(4.0);
-            }
+            // Always one scope, shown or not: egui numbers widgets in order,
+            // so a banner appearing before the fields would change their ids
+            // and take the focus from the one being typed in.
+            ui.scope(|ui| {
+                if let Some(error) = &e.error {
+                    ui.colored_label(RED, format!("Not saved: {error}"));
+                    ui.add_space(4.0);
+                }
+            });
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Changing a running preset would be confusing, as the run keeps
                     // using what it started with.
                     ui.add_enabled_ui(!busy, |ui| match self.tab {
-                        Tab::Playback => playback_ui(ui, e),
-                        Tab::Steps => math_ui(ui, e),
-                        Tab::Chain => chain_ui(ui, e, &names),
-                        Tab::Trim => {
-                            if let Some(message) = timeline_tab(ui, store, e) {
-                                self.message = Some(message);
-                            }
+                        Tab::Playback => {
+                            playback_ui(ui, e);
+                            section(ui, "Hub");
+                            ui.horizontal_wrapped(|ui| {
+                                let combos =
+                                    crate::hub_view::HubView::combos_for(&self.store, &e.name);
+                                if combos.is_empty() {
+                                    ui.weak("No combinations play this.");
+                                } else {
+                                    ui.label(format!("Played by {}", combos.join(", ")));
+                                }
+                                if ui
+                                    .button("Add combination…")
+                                    .on_hover_text("Plays it from any window")
+                                    .clicked()
+                                {
+                                    self.hub_view.add_for(&self.store, &self.worker, &e.name);
+                                }
+                            });
                         }
+                        Tab::Steps => {
+                            *pick = math_ui(ui, e, &self.store, arrows, !self.manager.focused)
+                        }
+                        Tab::Chain => chain_ui(ui, e, names, arrows),
                         Tab::Editor => {}
                     });
                 });
+        }
+    }
+
+    /// Something chosen from "Add from template".
+    fn template_pick(&mut self, pick: Pick) {
+        let root = self.store.root().to_path_buf();
+        match pick {
+            Pick::Unchanged(id) => {
+                let store = follow_core::templates::TemplateStore::new(&root);
+                match store.unchanged_starter(&id) {
+                    Some(template) => self.ask_first(Next::AddTemplate(Box::new(template), None)),
+                    // It changed since the menu opened, so it's looked at first.
+                    None => self.template_pick(Pick::Other(id)),
+                }
+            }
+            Pick::Other(id) => match Preview::load(&root, &id) {
+                Ok(preview) => self.template_preview = Some(preview),
+                Err(e) => self.message = Some(format!("{id}: {e}")),
+            },
+            Pick::Manage => self.manager_open = true,
+            Pick::SaveSteps => {
+                if let Some(e) = &self.editing {
+                    self.save_template = Some(SaveForm::new(&e.name, e.draft.steps.len()));
+                }
+            }
+        }
+    }
+
+    /// Adds a template to the open preset, once any unsaved drawing has been
+    /// dealt with, as steps play instead of it.
+    fn add_template(&mut self, template: &follow_core::templates::Template, units: Option<f64>) {
+        let Some(e) = &mut self.editing else {
+            return;
+        };
+        let has_recording = !e.saved.uses_chain()
+            && self
+                .store
+                .recording_path(&e.name, &e.saved)
+                .is_ok_and(|p| p.exists());
+        match follow_core::templates::insert(&e.draft, has_recording, template, units) {
+            Ok(inserted) => {
+                // Whatever was being changed is an undo of its own, and so is this.
+                e.history.settle(&e.draft);
+                e.draft = inserted.preset;
+                e.history.settle(&e.draft);
+                self.message = inserted.note;
+                self.template_preview = None;
+                self.save_changes();
+                // Steps play now, so the Editor shows them afresh.
+                self.amend = None;
+                self.amend_source = None;
+            }
+            Err(why) => {
+                let why = format!(
+                    "Not added: {why:#}. Use as new preset makes one that plays only this."
+                );
+                match &mut self.template_preview {
+                    Some(preview) => preview.error = Some(why),
+                    None => self.message = Some(why),
+                }
+            }
+        }
+    }
+
+    /// Makes a preset that plays only the previewed template, and opens it.
+    fn use_template_as_new(&mut self, preview: &Preview) {
+        let base = preview.id.rsplit('/').next().unwrap_or("Template");
+        let units = (preview.template.turns()).then_some(preview.units);
+        let made = self.store.unique_name(base).and_then(|name| {
+            let mut preset = preview.template.to_preset(units)?;
+            preset.start_delay_secs = self.config.timers.play_countdown_secs;
+            self.store.save(&name, &preset)?;
+            Ok(name)
         });
+        match made {
+            Ok(name) => {
+                self.template_preview = None;
+                self.refresh_names();
+                self.ask_first(Next::Open(name));
+            }
+            Err(e) => {
+                if let Some(p) = &mut self.template_preview {
+                    p.error = Some(format!("{e:#}"));
+                }
+            }
+        }
+    }
+
+    /// The preview, "Save steps as template" and manager windows.
+    fn template_windows(&mut self, ctx: &egui::Context) {
+        if self.manager_open {
+            let root = self.store.root().to_path_buf();
+            let can_add = self.editing.is_some();
+            let mut open = true;
+            let request =
+                crate::manager::manager_window(ctx, &mut self.manager, &root, &mut open, can_add);
+            self.manager_open = open;
+            match request {
+                Some(crate::manager::Request::Add(template, units)) => {
+                    self.ask_first(Next::AddTemplate(Box::new(template), units));
+                    if let Some(why) = self.message.as_ref().filter(|m| m.starts_with("Not added"))
+                    {
+                        self.manager.error = Some(why.clone());
+                    }
+                }
+                Some(crate::manager::Request::UseAsNew(id)) => match Preview::load(&root, &id) {
+                    Ok(preview) => self.use_template_as_new(&preview),
+                    Err(e) => self.manager.error = Some(e),
+                },
+                None => {}
+            }
+        } else {
+            self.manager.focused = false;
+        }
+        if let Some(mut preview) = self.template_preview.take() {
+            let draft = self.editing.as_ref().map(|e| &e.draft);
+            let answer = preview_window(ctx, &mut preview, draft);
+            self.template_preview = Some(preview);
+            match answer {
+                Some(PreviewAnswer::Add) => {
+                    if let (Some(p), Some(e)) = (&self.template_preview, &self.editing) {
+                        let template = Box::new(p.template.clone());
+                        let units = p.units_for(&e.draft);
+                        self.ask_first(Next::AddTemplate(template, units));
+                    }
+                }
+                Some(PreviewAnswer::UseAsNew) => {
+                    if let Some(p) = self.template_preview.take() {
+                        self.use_template_as_new(&p);
+                        if self.template_preview.is_none() && p.error.is_some() {
+                            self.template_preview = Some(p);
+                        }
+                    }
+                }
+                Some(PreviewAnswer::Cancel) => self.template_preview = None,
+                None => {}
+            }
+        }
+        if let (Some(mut form), Some(e)) = (self.save_template.take(), &self.editing) {
+            let draft = e.draft.clone();
+            match save_window(ctx, &mut form, &draft) {
+                Some(SaveAnswer::Save { replace }) => {
+                    match templates_view::save(self.store.root(), &draft, &mut form, replace) {
+                        Ok(id) => {
+                            self.message = Some(format!(
+                                "Saved as the template {id}. It's in Add from template."
+                            ));
+                            return;
+                        }
+                        Err(why) => form.error = Some(why),
+                    }
+                    self.save_template = Some(form);
+                }
+                Some(SaveAnswer::Cancel) => {}
+                None => self.save_template = Some(form),
+            }
+        }
     }
 
     /// Makes sure the editor shows the selected preset as it is on disk, unless it
@@ -1059,12 +1635,13 @@ impl App {
             self.amend_source = None;
             return;
         };
-        if self
-            .amend
-            .as_ref()
-            .is_some_and(|a| a.preset == e.name && a.is_dirty())
-        {
-            return;
+        if let Some(view) = self.amend.as_mut().filter(|a| a.preset == e.name) {
+            // Even with unsaved edits, which stay.
+            view.set_mode(e.saved.mouse_mode);
+            view.set_playback(e.saved.speed, e.saved.mouse_correction);
+            if view.is_dirty() {
+                return;
+            }
         }
         // Only reads the disk when something could have changed, as this runs on
         // every frame and recordings can be large.
@@ -1102,6 +1679,13 @@ impl App {
                     let mut view =
                         AmendView::new(e.name.clone(), recording, e.saved.mouse_mode, editable);
                     view.pen_speed = self.config.pen_speed;
+                    view.show_arrows = self.config.show_arrows;
+                    view.show_monitor = self.view_settings.monitor.show;
+                    view.set_screens(self.screens());
+                    view.set_playback(e.saved.speed, e.saved.mouse_correction);
+                    if let Some(start) = self.starts.get(&e.name) {
+                        view.set_start(*start);
+                    }
                     if std::mem::take(&mut self.press_tool_next) {
                         view.set_tool(Tool::Press);
                     }
@@ -1118,20 +1702,24 @@ impl App {
             Action::Save(recording) => self.save_amendment(&recording),
             Action::ConvertSteps => self.convert_steps(),
             Action::ConvertMath(style) => self.convert_to_math(style),
-            Action::OpenPreset(name) => self.request_select(&name),
+            Action::Correct(correction) => {
+                if let Some(e) = &mut self.editing {
+                    e.draft.mouse_correction = correction;
+                    self.save_changes();
+                }
+            }
+            Action::OpenPreset(name) => self.ask_first(Next::Open(name)),
         }
     }
 
     /// Replaces a recording's playback with steps joining its clicks and key
     /// presses.
     fn convert_to_math(&mut self, style: Style) {
-        if let Some(recording) = self
-            .amend
-            .as_ref()
-            .filter(|a| a.is_dirty())
-            .map(|a| a.current().clone())
-        {
-            self.save_amendment(&recording);
+        if let Err(why) = self.save_unsaved() {
+            self.message = Some(format!(
+                "Not converted, as your changes couldn't be saved: {why}"
+            ));
+            return;
         }
         let Some(e) = &self.editing else {
             return;
@@ -1156,6 +1744,7 @@ impl App {
     fn screen(&self, ctx: &egui::Context) -> (f64, f64, f64, f64) {
         let ppp = f64::from(ctx.pixels_per_point());
         follow_backend::virtual_screen()
+            .or_else(|| Area::around(&self.monitors).map(|a| (a.x, a.y, a.width, a.height)))
             .map(|(x, y, w, h)| (f64::from(x), f64::from(y), f64::from(w), f64::from(h)))
             .or_else(|| {
                 ctx.input(|i| i.viewport().monitor_size)
@@ -1167,10 +1756,17 @@ impl App {
     /// Shows the script over the screen at true size: in a native see-through
     /// window where there's one, and in a transparent egui window elsewhere.
     fn overlay_viewport(&mut self, ctx: &egui::Context, busy: bool) {
+        let asking = self.pending.is_some();
         if let Some(view) = &mut self.amend {
             view.set_locked(busy);
+            view.set_paused(asking);
         }
-        if self.overlay == OverlayMode::Off {
+        // It's on top of every window, so it would cover a question. It's back, in
+        // View, once that's answered.
+        if asking && self.overlay == OverlayMode::Edit {
+            self.overlay = OverlayMode::View;
+        }
+        if asking || self.overlay == OverlayMode::Off {
             self.native = None;
             self.native_through = None;
             self.native_frame = None;
@@ -1232,9 +1828,11 @@ impl App {
             native.set_click_through(!edit);
             self.native_through = Some(!edit);
         }
+        let mut clickable = self.clickable.clone();
+        clickable.extend(view.take_on_screen_choice());
+        native.set_let_through(&in_screen_pixels(ctx, &clickable));
         let area = overlay_area(screen);
         let window = (area.0, area.1);
-        let surface = view.overlay_view(window, screen, 1.0);
         let kind = Surface::Overlay { px_per_unit: 1.0 };
         let mut close = false;
         for event in native.events() {
@@ -1254,6 +1852,8 @@ impl App {
                 }
             };
             if edit {
+                // Afresh for each event, as drawing or dragging can move the origin.
+                let surface = view.overlay_view(window, screen, 1.0);
                 view.pointer_input(&pointer, &surface, kind);
             }
         }
@@ -1308,7 +1908,9 @@ impl App {
                     unsupported = true;
                     return;
                 }
-                if ctx.input(|i| i.viewport().close_requested()) {
+                if ctx.input(|i| {
+                    i.viewport().close_requested() || edit && i.key_pressed(egui::Key::Escape)
+                }) {
                     closed = true;
                 }
                 let Some(view) = amend.as_mut() else {
@@ -1365,6 +1967,7 @@ impl App {
             .with_visible(self.overlay == OverlayMode::Edit)
             .with_always_on_top()
             .with_resizable(false)
+            .with_minimize_button(false)
             .with_position([
                 ((screen.0 + screen.2 / 2.0) / ppp) as f32 - 240.0,
                 (screen.1 / ppp) as f32 + 30.0,
@@ -1378,21 +1981,36 @@ impl App {
             if mode != OverlayMode::Edit {
                 return;
             }
-            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            // Minimised counts as closed, as some desktops offer it regardless.
+            // Edit takes the mouse, so without this window there'd be no way out.
+            let left = ctx.input(|i| {
+                i.viewport().close_requested()
+                    || i.viewport().minimized == Some(true)
+                    || i.key_pressed(egui::Key::Escape)
+            });
+            if left {
                 mode = OverlayMode::Off;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(view) = amend.as_mut() {
-                    let note = if view.is_fixed() {
-                        ""
-                    } else {
-                        "Drag empty space to move the drawing to where it'll start."
-                    };
-                    action = view.overlay_tools(ui, &mut mode, &mut opacity, note);
-                }
-            });
+            egui::CentralPanel::default()
+                .frame(theme::filled_panel(ctx))
+                .show(ctx, |ui| {
+                    if let Some(view) = amend.as_mut() {
+                        let note = if view.is_fixed() {
+                            ""
+                        } else {
+                            "Drag empty space to move the drawing to where it'll start."
+                        };
+                        action = view.overlay_tools(ui, &mut mode, &mut opacity, note);
+                    }
+                });
         });
-        self.overlay = mode;
+        if mode != self.overlay {
+            self.overlay = mode;
+            // The tools window may be all that's redrawing, and the overlay only
+            // goes when the main window does.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        self.keep_view_choices();
         if opacity != self.config.overlay_opacity {
             self.config.overlay_opacity = opacity;
             self.save_config();
@@ -1410,42 +2028,93 @@ impl App {
         let parts: Vec<String> = e.saved.chain.iter().map(|i| i.preset.clone()).collect();
         let error = e.preview_error.clone();
         let is_chain = !parts.is_empty();
+        let asking = self.pending.is_some();
         let Some(view) = &mut self.amend else {
             ui.colored_label(RED, error.unwrap_or_else(|| "This can't be shown.".into()));
             return;
         };
+        view.set_paused(asking);
         let mut action = None;
         if is_chain {
             action = view.chain_links(ui, &parts);
         }
+        view.keys_elsewhere = self.manager.focused;
         if let Some(a) = view.ui(ui, is_chain, &mut self.overlay) {
             action = Some(a);
         }
+        self.keep_view_choices();
         if let Some(action) = action {
             self.apply_action(action);
         }
     }
 
     fn save_amendment(&mut self, recording: &Recording) {
-        let Some(e) = &mut self.editing else {
-            return;
-        };
-        match self.store.amend_recording(&e.name, &e.saved, recording) {
-            Ok(()) => {
-                if let Some(view) = &mut self.amend {
-                    view.mark_saved();
-                }
-                e.trim = Trim::default();
-                Self::refresh_preview(&self.store, e);
-                let name = e.name.clone();
-                follow_app::log_line(&self.store, &format!("{name}: saved"));
-                self.refresh_names();
-            }
-            Err(err) => self.message = Some(format!("{err:#}")),
+        if let Err(why) = self.write_amendment(recording) {
+            self.message = Some(why);
         }
     }
 
+    /// Saves unsaved edits, if there are any. Whatever needed them saved mustn't
+    /// carry on if this fails.
+    fn save_unsaved(&mut self) -> Result<(), String> {
+        self.save_changes();
+        if let Some(why) = self.editing.as_ref().and_then(|e| e.error.clone()) {
+            return Err(why);
+        }
+        let unsaved = self.amend.as_ref().filter(|a| a.is_dirty());
+        match unsaved.map(|a| a.current().clone()) {
+            Some(recording) => self.write_amendment(&recording),
+            None => Ok(()),
+        }
+    }
+
+    fn write_amendment(&mut self, recording: &Recording) -> Result<(), String> {
+        let Some(e) = &mut self.editing else {
+            return Err("no preset is open".into());
+        };
+        self.store
+            .amend_recording(&e.name, &e.saved, recording)
+            .map_err(|err| format!("{err:#}"))?;
+        if let Some(view) = &mut self.amend {
+            view.mark_saved();
+        }
+        Self::refresh_preview(&self.store, e);
+        let name = e.name.clone();
+        follow_app::log_line(&self.store, &format!("{name}: saved"));
+        self.refresh_names();
+        Ok(())
+    }
+
+    /// The hotkey records without asking, as it works from any window. So if that
+    /// replaced what was being edited, the edits move into Undo.
+    fn recording_finished(&mut self, name: &str) {
+        let (Some(e), Some(view)) = (&self.editing, &mut self.amend) else {
+            return;
+        };
+        if e.name != name || !view.is_dirty() {
+            return;
+        }
+        let Ok(recording) = self.store.load_recording(name, &e.saved) else {
+            return;
+        };
+        // A cancelled recording leaves the file as it was.
+        if view.matches(&recording) {
+            return;
+        }
+        view.take_new_recording(recording, e.saved.mouse_mode);
+        self.pending = None;
+        self.unsaved_error = None;
+        self.message =
+            Some("Showing the new recording. Undo brings back your unsaved changes.".into());
+    }
+
     fn convert_steps(&mut self) {
+        if let Err(why) = self.save_unsaved() {
+            self.message = Some(format!(
+                "Not converted, as your changes couldn't be saved: {why}"
+            ));
+            return;
+        }
         let Some(e) = &self.editing else {
             return;
         };
@@ -1584,7 +2253,7 @@ impl App {
             self.image_form = None;
         }
         if create {
-            self.create_from_image();
+            self.ask_first(Next::FromImage);
         }
     }
 
@@ -1592,6 +2261,58 @@ impl App {
         if let Err(e) = self.store.save_config(&self.config) {
             self.settings_error = Some(format!("{e:#}"));
         }
+    }
+
+    /// Remembers the Arrows box, from the editor or the overlay's toolbar.
+    fn keep_view_choices(&mut self) {
+        let Some(view) = &self.amend else {
+            return;
+        };
+        let (arrows, monitor) = (view.show_arrows, view.show_monitor);
+        if self.starts.get(&view.preset) != Some(&view.start()) {
+            self.starts.insert(view.preset.clone(), view.start());
+        }
+        if arrows != self.config.show_arrows {
+            self.config.show_arrows = arrows;
+            self.save_config();
+        }
+        if monitor != self.view_settings.monitor.show {
+            self.view_settings.monitor.show = monitor;
+            self.monitor_draft.show = monitor;
+            self.save_view_settings();
+        }
+    }
+
+    fn save_view_settings(&mut self) {
+        if let Err(e) = self.store.save_view_settings(&self.view_settings) {
+            self.message = Some(format!("The monitor setting wasn't saved: {e:#}"));
+        }
+    }
+
+    fn check_monitors(&mut self, ctx: &egui::Context) {
+        if self
+            .monitors_checked
+            .is_some_and(|at| at.elapsed() < MONITORS_EVERY)
+        {
+            return;
+        }
+        self.monitors_checked = Some(Instant::now());
+        self.monitors = follow_backend::monitors();
+        let ppp = ctx.pixels_per_point();
+        self.monitor_size = ctx
+            .input(|i| i.viewport().monitor_size)
+            .filter(|size| size.x > 0.0 && size.y > 0.0)
+            .map(|size| ((size.x * ppp).round() as i32, (size.y * ppp).round() as i32));
+        let screens = self.screens();
+        if let Some(view) = &mut self.amend {
+            view.set_screens(screens);
+        }
+    }
+
+    fn screens(&self) -> Screens {
+        self.view_settings
+            .monitor
+            .screens(&self.monitors, self.monitor_size)
     }
 
     fn hotkey_row(
@@ -1643,6 +2364,36 @@ impl App {
     }
 
     fn set_hotkeys(&mut self, hotkeys: Hotkeys) {
+        let new = [
+            hotkeys.record,
+            hotkeys.play_pause,
+            hotkeys.overlay,
+            hotkeys.panic,
+        ];
+        if let Some(key) = new
+            .into_iter()
+            .find(|k| !self.hotkeys.contains(*k) && follow_core::hotkey::is_typing_key(*k))
+        {
+            self.settings_error = Some(format!(
+                "{key} is for typing, so it can't be a hotkey: it would act in every window. Try an F key."
+            ));
+            return;
+        }
+        if let Ok((hub, _)) = self.store.hub() {
+            let new = [
+                hotkeys.record,
+                hotkeys.play_pause,
+                hotkeys.overlay,
+                hotkeys.panic,
+            ];
+            for key in new.into_iter().filter(|k| !self.hotkeys.contains(*k)) {
+                if let Some(m) = hub.uses_key(key) {
+                    self.settings_error =
+                        Some(format!("{key} is used by the hub, for {}.", m.preset));
+                    return;
+                }
+            }
+        }
         match self.config.set_hotkeys(hotkeys) {
             Ok(()) => {
                 self.hotkeys = hotkeys;
@@ -1667,6 +2418,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .default_width(470.0)
+            .vscroll(true)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 section(ui, "Hotkeys");
@@ -1724,7 +2476,7 @@ impl App {
                 ui.separator();
 
                 section(ui, "Appearance");
-                let before = (self.config.theme, self.config.overlay_opacity, self.config.pen_speed);
+                let before = (self.config.theme, self.config.overlay_opacity, self.config.pen_speed, self.config.show_arrows);
                 ui.horizontal(|ui| {
                     ui.label("Theme");
                     ui.selectable_value(&mut self.config.theme, Theme::System, "System");
@@ -1740,12 +2492,30 @@ impl App {
                     ui.add(egui::DragValue::new(&mut self.config.pen_speed).range(10.0..=100_000.0).speed(10.0).suffix(" px/s"))
                         .on_hover_text("How fast lines drawn in the editor play. Above about 600, Windows may accelerate them.");
                 });
-                if before != (self.config.theme, self.config.overlay_opacity, self.config.pen_speed) {
+                ui.checkbox(&mut self.config.show_arrows, "Arrows on paths")
+                    .on_hover_text("Shows which way the mouse moves, in the editor, overlay and previews");
+                if before != (self.config.theme, self.config.overlay_opacity, self.config.pen_speed, self.config.show_arrows) {
                     theme::apply(ctx, self.config.theme);
                     if let Some(view) = &mut self.amend {
                         view.pen_speed = self.config.pen_speed;
+                        view.show_arrows = self.config.show_arrows;
                     }
                     self.save_config();
+                }
+                ui.add_space(4.0);
+                ui.separator();
+
+                section(ui, "Monitor");
+                ui.weak("Drawn in the Editor and on the overlay, to show where a script fits.");
+                if monitor::settings_ui(ui, &mut self.monitor_draft, &self.monitors)
+                    && self.monitor_draft.validate().is_ok()
+                {
+                    self.view_settings.monitor = self.monitor_draft.clone();
+                    self.save_view_settings();
+                    let screens = self.screens();
+                    if let Some(view) = &mut self.amend {
+                        view.set_screens(screens);
+                    }
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -1782,14 +2552,55 @@ impl App {
                 self.settings_error = Some(format!("{name}: {e:#}"));
             }
         }
-        if let Some(name) = self.editing.as_ref().map(|e| e.name.clone()) {
-            self.select(&name);
+        let Some(e) = &mut self.editing else {
+            return;
+        };
+        // Not reloaded, which would drop unsaved edits.
+        if let Ok(saved) = self.store.load(&e.name) {
+            e.draft.start_delay_secs = saved.start_delay_secs;
+            e.saved = saved;
         }
     }
 
     fn windows(&mut self, ctx: &egui::Context, shared: &Shared) {
         self.settings_window(ctx, shared);
+        let names: Vec<String> = self.names.iter().map(|(n, _)| n.clone()).collect();
+        let selected = self.editing.as_ref().map(|e| e.name.clone());
+        self.hub_view.show(
+            ctx,
+            &self.store,
+            crate::hub_view::Presets {
+                names: &names,
+                selected: selected.as_deref(),
+            },
+            &self.hotkeys,
+            shared,
+            &self.worker,
+        );
         if let Some(group) = self.confirm_delete.clone() {
+            if self.delete_users.as_ref().is_none_or(|(g, _)| *g != group) {
+                let users = self
+                    .names
+                    .iter()
+                    .map(|(n, _)| n)
+                    .filter(|n| !group.contains(n))
+                    .filter(|n| {
+                        self.store
+                            .load(n)
+                            .is_ok_and(|p| p.chain.iter().any(|c| group.contains(&c.preset)))
+                    })
+                    .cloned()
+                    .collect();
+                self.delete_users = Some((group.clone(), users));
+            }
+            let users = self
+                .delete_users
+                .as_ref()
+                .map(|(_, u)| u.clone())
+                .unwrap_or_default();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.confirm_delete = None;
+            }
             egui::Window::new(if group.len() == 1 {
                 "Delete preset?"
             } else {
@@ -1803,6 +2614,16 @@ impl App {
                 ui.label(format!(
                     "Delete \"{names}\" and everything in it? This can't be undone."
                 ));
+                if !users.is_empty() {
+                    ui.colored_label(
+                        AMBER,
+                        format!(
+                            "Used in the chain{} \"{}\", which won't play without it.",
+                            if users.len() == 1 { "" } else { "s" },
+                            users.join("\", \"")
+                        ),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -1812,15 +2633,17 @@ impl App {
                         )
                         .clicked()
                     {
+                        let mut removed = Vec::new();
                         for name in &group {
-                            if let Err(e) = self.store.remove(name) {
-                                self.message = Some(format!("{e:#}"));
+                            match self.store.remove(name) {
+                                Ok(()) => removed.push(name.clone()),
+                                Err(e) => self.message = Some(format!("{e:#}")),
                             }
                         }
                         if self
                             .editing
                             .as_ref()
-                            .is_some_and(|e| group.contains(&e.name))
+                            .is_some_and(|e| removed.contains(&e.name))
                         {
                             self.editing = None;
                             self.amend = None;
@@ -1838,46 +2661,7 @@ impl App {
                 });
             });
         }
-        if let Some(pending) = &self.pending {
-            let (title, target) = match pending {
-                Pending::Close => ("Save your changes before closing?", None),
-                Pending::Select(name) => ("Save your changes first?", Some(name.clone())),
-            };
-            egui::Window::new("Unsaved changes")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(title);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let finish = |app: &mut App, ctx: &egui::Context| {
-                            app.pending = None;
-                            match &target {
-                                Some(name) => app.select(name),
-                                None => {
-                                    app.amend = None;
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            }
-                        };
-                        if primary(ui, true, "Save").clicked() {
-                            if let Some(recording) =
-                                self.amend.as_ref().map(|a| a.current().clone())
-                            {
-                                self.save_amendment(&recording);
-                            }
-                            finish(self, ctx);
-                        }
-                        if ui.button("Don't save").clicked() {
-                            finish(self, ctx);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending = None;
-                        }
-                    });
-                });
-        }
+        self.unsaved_question(ctx);
         if let Some(checks) = self.doctor.clone() {
             let mut open = true;
             egui::Window::new("Setup check")
@@ -1905,8 +2689,47 @@ impl App {
     }
 
     /// Keyboard shortcuts for the preset list, as in a file explorer.
+    fn unsaved_question(&mut self, ctx: &egui::Context) {
+        let Some(next) = &self.pending else {
+            return;
+        };
+        let name = self.editing.as_ref().map_or("", |e| e.name.as_str());
+        let question = match next {
+            Next::Close => format!("Save your changes to \"{name}\" before closing?"),
+            _ => format!("Save your changes to \"{name}\" first?"),
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new("unsaved-changes"))
+            .frame(egui::Frame::window(&ctx.style()))
+            .show(ctx, |ui| {
+                ui.set_max_width(300.0);
+                ui.heading("Unsaved changes");
+                ui.add_space(6.0);
+                ui.label(question);
+                if let Some(why) = &self.unsaved_error {
+                    ui.colored_label(RED, format!("Couldn't save, so nothing was lost: {why}"));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary(ui, true, "Save").clicked() {
+                        answer = Some(Answer::Save);
+                    }
+                    if ui.button("Don't save").clicked() {
+                        answer = Some(Answer::DontSave);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(Answer::Cancel);
+                    }
+                });
+            });
+        if let Some(answer) = answer {
+            self.answer(answer, ctx);
+        }
+    }
+
     fn global_shortcuts(&mut self, ctx: &egui::Context, busy: bool) {
-        if busy {
+        // A question has to be answered first. Ctrl+N would lose what it's asking about.
+        if busy || self.pending.is_some() {
             return;
         }
         let new = ctx.input_mut(|i| {
@@ -1916,7 +2739,7 @@ impl App {
             ))
         });
         if new {
-            self.new_preset();
+            self.ask_first(Next::New);
         }
         let comma = ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -1927,8 +2750,25 @@ impl App {
         if comma {
             self.settings_open = true;
         }
-        if ctx.wants_keyboard_input() || self.listening.is_some() {
+        let hub = ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::H,
+            ))
+        });
+        if hub && !self.hub_view.is_listening() {
+            self.hub_view.toggle(&self.store, &self.worker);
+        }
+        if ctx.wants_keyboard_input()
+            || self.listening.is_some()
+            || self.hub_view.is_listening()
+            || self.manager.focused
+        {
             return;
+        }
+        // Edit takes the mouse, so Esc leaves it from here too.
+        if self.overlay == OverlayMode::Edit && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.overlay = OverlayMode::Off;
         }
         let (rename, delete) = ctx.input(|i| {
             (
@@ -1941,7 +2781,8 @@ impl App {
                 self.start_rename(&name);
             }
         }
-        if delete && !self.selection.is_empty() {
+        // Elsewhere Del would be meant for what's being edited there.
+        if delete && self.list_focused && !self.selection.is_empty() {
             self.confirm_delete = Some(self.selection.clone());
         }
     }
@@ -1957,6 +2798,26 @@ fn overlay_area(screen: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
         screen.2 - 2.0,
         screen.3 - 2.0,
     )
+}
+
+/// Parts of the main window, as the desktop's pixels.
+fn in_screen_pixels(ctx: &egui::Context, rects: &[egui::Rect]) -> Vec<(i32, i32, i32, i32)> {
+    let Some(window) = ctx.input(|i| i.viewport().inner_rect) else {
+        return Vec::new();
+    };
+    let scale = ctx.pixels_per_point();
+    rects
+        .iter()
+        .map(|rect| {
+            let r = rect.translate(window.min.to_vec2()) * scale;
+            (
+                r.left().floor() as i32,
+                r.top().floor() as i32,
+                r.right().ceil() as i32,
+                r.bottom().ceil() as i32,
+            )
+        })
+        .collect()
 }
 
 fn tools_viewport() -> egui::ViewportId {
@@ -2263,28 +3124,53 @@ fn drift_line(ui: &mut egui::Ui, analysis: &Analysis) {
     }
 }
 
-fn math_ui(ui: &mut egui::Ui, e: &mut Editing) {
+fn math_ui(
+    ui: &mut egui::Ui,
+    e: &mut Editing,
+    store: &PresetStore,
+    arrows: bool,
+    keys: bool,
+) -> Option<Pick> {
     ui.weak("Describe input exactly instead of recording it. Holding keys with no mouse steps can't veer, and lines and circles are calculated, so they repeat exactly. Steps play instead of any recording.");
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.menu_button("Add from template", |ui| {
-            for (group, items) in templates() {
-                ui.menu_button(group, |ui| {
-                    for (name, steps) in items {
-                        if ui.button(name).clicked() {
-                            e.draft.steps.extend(steps);
-                            ui.close();
-                        }
-                    }
-                });
-            }
+    // Undo and Redo, unless a box has the keys for its own.
+    if keys && !ui.ctx().wants_keyboard_input() {
+        let (undo, redo) = ui.ctx().input_mut(|i| {
+            let mut pressed = |key| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key))
+            };
+            (pressed(egui::Key::Z), pressed(egui::Key::Y))
         });
+        if undo {
+            e.history.step(&mut e.draft, true);
+        }
+        if redo {
+            e.history.step(&mut e.draft, false);
+        }
+    }
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        pick = template_menu(ui, store.root(), true);
         if ui
             .add_enabled(!e.draft.steps.is_empty(), egui::Button::new("Clear steps"))
             .on_hover_text("Go back to playing the recording")
             .clicked()
         {
             e.draft.steps.clear();
+        }
+        if ui
+            .add_enabled(!e.history.undo.is_empty(), egui::Button::new("Undo"))
+            .on_hover_text("Ctrl+Z")
+            .clicked()
+        {
+            e.history.step(&mut e.draft, true);
+        }
+        if ui
+            .add_enabled(!e.history.redo.is_empty(), egui::Button::new("Redo"))
+            .on_hover_text("Ctrl+Y")
+            .clicked()
+        {
+            e.history.step(&mut e.draft, false);
         }
         ui.separator();
         ui.label("Mouse counts per degree");
@@ -2306,14 +3192,6 @@ fn math_ui(ui: &mut egui::Ui, e: &mut Editing) {
         }
     });
     ui.add_space(6.0);
-    if e.draft.mouse_mode == MouseMode::Absolute
-        && !e.draft.steps.is_empty()
-        && ui
-            .button("Math steps need relative mouse mode: switch to it")
-            .clicked()
-    {
-        e.draft.mouse_mode = MouseMode::Relative;
-    }
     ui.columns(2, |columns| {
         let id = columns[0].id().with("steps");
         steps_ui(&mut columns[0], &mut e.draft.steps, id);
@@ -2324,7 +3202,7 @@ fn math_ui(ui: &mut egui::Ui, e: &mut Editing) {
                     "One loop takes {:.2}s. Mouse path:",
                     a.duration_us as f64 / 1e6
                 ));
-                path_ui(right, a, 300.0);
+                path_ui(right, a, 300.0, arrows);
                 drift_line(right, a);
             }
             (_, Some(err)) if e.draft.uses_script() => {
@@ -2335,9 +3213,14 @@ fn math_ui(ui: &mut egui::Ui, e: &mut Editing) {
             }
         }
     });
+    // A gesture's over once nothing's held or being typed into.
+    if !ui.input(|i| i.pointer.any_down()) && !ui.ctx().wants_keyboard_input() {
+        e.history.settle(&e.draft);
+    }
+    pick
 }
 
-fn chain_ui(ui: &mut egui::Ui, e: &mut Editing, names: &[String]) {
+fn chain_ui(ui: &mut egui::Ui, e: &mut Editing, names: &[String], arrows: bool) {
     ui.weak("Plays other presets in order, as one script. Repeat, endless and input settings come from this preset, on the Settings tab. A chain plays instead of any steps or recording.");
     ui.add_space(6.0);
     let own_name = e.name.clone();
@@ -2419,87 +3302,9 @@ fn chain_ui(ui: &mut egui::Ui, e: &mut Editing, names: &[String]) {
             "One loop takes {:.2}s. Combined mouse path:",
             a.duration_us as f64 / 1e6
         ));
-        path_ui(ui, a, 300.0);
+        path_ui(ui, a, 300.0, arrows);
         drift_line(ui, a);
     }
-}
-
-fn timeline_tab(ui: &mut egui::Ui, store: &PresetStore, e: &mut Editing) -> Option<String> {
-    let mut message = None;
-    let Some(analysis) = &e.analysis else {
-        ui.weak(e.preview_error.as_deref().unwrap_or("Nothing to show yet."));
-        return None;
-    };
-    let can_trim = !e.draft.uses_script();
-    let total = analysis.duration_us as f32 / 1e6;
-    ui.label(format!("One loop takes {total:.2}s."));
-    ui.add_space(4.0);
-    timeline_ui(ui, analysis, &mut e.trim, can_trim);
-    ui.add_space(8.0);
-    if can_trim {
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "Keep {:.2}s to {:.2}s (drag the orange handles)",
-                total * e.trim.start,
-                total * e.trim.end
-            ));
-            if ui
-                .add_enabled(!e.trim.is_full(), egui::Button::new("Apply trim"))
-                .clicked()
-            {
-                let (start, end) = (
-                    (total * e.trim.start * 1e6) as u64,
-                    (total * e.trim.end * 1e6) as u64,
-                );
-                let end = (e.trim.end < 1.0).then_some(end);
-                let result = (|| -> anyhow::Result<()> {
-                    let recording = store.load_recording(&e.name, &e.draft)?;
-                    let trimmed = recording.trim(start, end);
-                    anyhow::ensure!(
-                        !trimmed.events.is_empty(),
-                        "that range has no events, so nothing changed"
-                    );
-                    let path = store.recording_path(&e.name, &e.draft)?;
-                    std::fs::copy(&path, path.with_extension("jsonl.bak"))?;
-                    store.save_recording(&e.name, &e.draft, &trimmed)
-                })();
-                match result {
-                    Ok(()) => {
-                        e.trim = Trim::default();
-                        message = Some(
-                            "Trimmed. The previous version is saved as recording.jsonl.bak."
-                                .to_string(),
-                        );
-                    }
-                    Err(err) => message = Some(format!("{err:#}")),
-                }
-            }
-            if ui
-                .add_enabled(!e.trim.is_full(), egui::Button::new("Reset"))
-                .clicked()
-            {
-                e.trim = Trim::default();
-            }
-        });
-    }
-    ui.add_space(8.0);
-    ui.label("Mouse path (green dot is the start, red ring the end):");
-    path_ui(ui, analysis, 260.0);
-    drift_line(ui, analysis);
-    if analysis.net != (0, 0)
-        && can_trim
-        && e.draft.mouse_mode == MouseMode::Relative
-        && ui
-            .button("Cancel the drift")
-            .on_hover_text("Sets Mouse correction. The recording itself isn't changed.")
-            .clicked()
-    {
-        e.draft.mouse_correction = MouseCorrection::CloseLoop;
-    }
-    if message.is_some() {
-        App::refresh_preview(store, e);
-    }
-    message
 }
 
 fn log_ui(ui: &mut egui::Ui) {
@@ -2514,14 +3319,23 @@ fn log_ui(ui: &mut egui::Ui) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(pacer) = &mut self.pacer {
+            pacer.wait(ctx.input(|i| i.pointer.any_down()));
+        }
         let shared = self.worker.shared.lock().unwrap().clone();
         let busy = shared.activity != Activity::Idle;
         self.take_heard_key();
 
         // A recording just finished: what's on disk is new.
-        if matches!(self.last_activity, Activity::Recording { .. }) && !busy {
+        let recorded = match &self.last_activity {
+            Activity::Recording { name, .. } | Activity::RecordCountdown { name, .. } if !busy => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
+        if let Some(name) = recorded {
+            self.recording_finished(&name);
             if let Some(e) = &mut self.editing {
-                e.trim = Trim::default();
                 Self::refresh_preview(&self.store, e);
             }
             self.refresh_names();
@@ -2531,11 +3345,18 @@ impl eframe::App for App {
         // The overlay hotkey steps through off, view and edit, from any window.
         if shared.overlay_presses != self.overlay_presses_seen {
             self.overlay_presses_seen = shared.overlay_presses;
-            self.overlay = match self.overlay {
-                OverlayMode::Off => OverlayMode::View,
-                OverlayMode::View if !busy => OverlayMode::Edit,
-                _ => OverlayMode::Off,
-            };
+            if self.pending.is_none() {
+                self.overlay = match self.overlay {
+                    OverlayMode::Off => OverlayMode::View,
+                    // Only what can be edited, not math steps' preview.
+                    OverlayMode::View
+                        if !busy && self.amend.as_ref().is_some_and(|v| v.can_edit()) =>
+                    {
+                        OverlayMode::Edit
+                    }
+                    _ => OverlayMode::Off,
+                };
+            }
         }
 
         // Dropping a PNG on the window starts making a script from it.
@@ -2546,24 +3367,25 @@ impl eframe::App for App {
                 .and_then(|f| f.path.as_ref())
                 .map(|p| p.display().to_string())
         });
-        if let Some(path) = dropped.filter(|_| !busy) {
+        if let Some(path) = dropped.filter(|_| !busy && self.pending.is_none()) {
             let name = name_from_path(&path);
             self.image_form = Some(ImageForm::new(path, name));
         }
 
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.amend.as_ref().is_some_and(|a| a.is_dirty())
-        {
+        if ctx.input(|i| i.viewport().close_requested()) && self.has_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Close);
+            self.ask_first(Next::Close);
         }
 
         self.global_shortcuts(ctx, busy);
+        self.check_monitors(ctx);
+        self.clickable.clear();
         self.top_bar(ctx, &shared);
         self.status_bar(ctx);
         self.side_panel(ctx, busy);
         self.central(ctx, busy);
         self.windows(ctx, &shared);
+        self.template_windows(ctx);
         self.image_window(ctx);
         self.overlay_viewport(ctx, busy);
         self.save_changes();
@@ -2574,15 +3396,21 @@ impl eframe::App for App {
         }
     }
 
-    /// Lets an egui overlay window show what's behind it. Every panel in the main
-    /// window paints its own background, so that stays solid.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+    /// The main window's background, as its panels leave it to this. This is only
+    /// the main window: eframe clears the overlay and tools windows to transparent.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        theme::surface(visuals.dark_mode).to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Lets go of any held keys before the process ends.
         self.worker.shutdown();
+        if follow_backend::HUB_SUPPORTED && crate::hub_view::HubView::keep_running(&self.store) {
+            // It takes the hub over once this process has gone.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--background").spawn();
+            }
+        }
     }
 }
 
@@ -2598,10 +3426,581 @@ mod tests {
         assert!(x + w < screen.0 + screen.2 && y + h < screen.1 + screen.3);
     }
 
+    /// An app on its own folder, with "a" open and a line drawn but not saved.
+    struct Rig {
+        app: App,
+        ctx: egui::Context,
+        root: std::path::PathBuf,
+        /// "a" as it is on disk, and with the unsaved line.
+        saved: Recording,
+        edited: Recording,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn wobbly(y: i32) -> Recording {
+        Recording {
+            header: Header::new(false),
+            events: (1..=120)
+                .map(|i| follow_core::event::TimedEvent {
+                    t: i * 8000,
+                    event: follow_core::event::InputEvent::MoveRel {
+                        dx: 4,
+                        dy: if i % 2 == 0 { y } else { -y },
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn rig() -> Rig {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("follow-me-gui-test-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.clone());
+        for (name, y) in [("a", 1), ("b", 3)] {
+            store.save(name, &Preset::default()).unwrap();
+            store
+                .save_recording(name, &Preset::default(), &wobbly(y))
+                .unwrap();
+        }
+        let mut app = App::with_parts(store, Config::default(), Worker::idle(), None);
+        app.refresh_names();
+        assert!(app.select("a"));
+        app.sync_amend();
+        let mut rig = Rig {
+            app,
+            ctx: egui::Context::default(),
+            root,
+            saved: wobbly(1),
+            edited: wobbly(1),
+        };
+        rig.edit();
+        rig
+    }
+
+    impl Rig {
+        fn edit(&mut self) {
+            let view = self.app.amend.as_mut().unwrap();
+            view.set_tool(Tool::Line);
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+            let surface = view.make_view(rect);
+            let mut pointer = PointerTracker::default();
+            let (from, to) = (Pos2::new(100.0, 100.0), Pos2::new(300.0, 160.0));
+            for p in [
+                pointer.press(from),
+                pointer.moved(to, false),
+                pointer.release(to),
+            ] {
+                view.pointer_input(&p, &surface, Surface::Canvas);
+            }
+            assert!(view.is_dirty());
+            self.edited = view.current().clone();
+        }
+
+        fn on_disk(&self, name: &str) -> Recording {
+            let preset = self.app.store.load(name).unwrap();
+            self.app.store.load_recording(name, &preset).unwrap()
+        }
+
+        fn steps_in(&self, name: &str) -> usize {
+            self.app.store.load(name).unwrap().steps.len()
+        }
+
+        fn has_edits(&self) -> bool {
+            self.app
+                .amend
+                .as_ref()
+                .is_some_and(|a| a.is_dirty() && *a.current() == self.edited)
+        }
+
+        /// A folder where the backup goes, so saving "a" fails.
+        fn break_saving(&self) {
+            std::fs::create_dir(self.root.join("presets/a/recording.jsonl.bak")).unwrap();
+        }
+    }
+
+    fn risky() -> Vec<Next> {
+        let (a, b) = (|| "a".to_string(), || "b".to_string());
+        vec![
+            Next::Open(b()),
+            Next::Edit(b()),
+            Next::New,
+            Next::Duplicate(a()),
+            Next::Duplicate(b()),
+            Next::Merge(vec![a(), b()]),
+            Next::Chain(vec![a(), b()]),
+            Next::Import,
+            Next::FromImage,
+            Next::RemoveJitter(b(), Smoothing::Strong),
+            Next::ToMath(b(), Style::Lines),
+            Next::Record(a()),
+            Next::AddTemplate(Box::new(line_template()), None),
+            Next::Close,
+        ]
+    }
+
+    fn line_template() -> follow_core::templates::Template {
+        follow_core::templates::Template {
+            description: String::new(),
+            units_per_degree: None,
+            steps: vec![follow_core::math::Step::Line {
+                dx: 40.0,
+                dy: 0.0,
+                duration: "200ms".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn adding_a_template_is_one_undo_of_steps_and_mode() {
+        let mut r = rig();
+        r.app.amend.as_mut().unwrap().revert();
+        r.app
+            .ask_first(Next::AddTemplate(Box::new(line_template()), None));
+        assert!(r.app.pending.is_none(), "nothing unsaved to ask about");
+        assert_eq!(r.steps_in("a"), 1, "saved straight away");
+        let e = r.app.editing.as_mut().unwrap();
+        assert!(r
+            .app
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("instead of its recording")));
+        e.history.step(&mut e.draft, true);
+        assert!(e.draft.steps.is_empty());
+        e.history.step(&mut e.draft, false);
+        assert_eq!(e.draft.steps.len(), 1);
+    }
+
+    #[test]
+    fn a_template_that_cant_be_added_changes_nothing() {
+        let mut r = rig();
+        r.app.amend.as_mut().unwrap().revert();
+        let placed = follow_core::templates::Template {
+            steps: vec![follow_core::math::Step::MoveTo { x: 3, y: 3 }],
+            ..line_template()
+        };
+        let before = r.app.editing.as_ref().unwrap().draft.clone();
+        r.app.ask_first(Next::AddTemplate(Box::new(placed), None));
+        assert_eq!(r.app.editing.as_ref().unwrap().draft, before);
+        assert!(r
+            .app
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Not added")));
+    }
+
+    #[test]
+    fn anything_that_would_lose_edits_asks_and_does_nothing_yet() {
+        for next in risky() {
+            let mut r = rig();
+            r.app.ask_first(next.clone());
+            assert!(r.app.pending.is_some(), "{next:?} didn't ask");
+            assert!(r.has_edits() && r.app.is_editing("a"), "{next:?}");
+            assert_eq!(r.on_disk("a"), r.saved, "{next:?}");
+            assert_eq!(r.steps_in("a") + r.steps_in("b"), 0, "{next:?}");
+            assert_eq!(r.app.store.list().unwrap().len(), 2, "{next:?}");
+
+            r.app.answer(Answer::Cancel, &r.ctx);
+            assert!(r.app.pending.is_none() && r.has_edits(), "{next:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_goes_no_further() {
+        for next in risky() {
+            let mut r = rig();
+            r.break_saving();
+            r.app.ask_first(next.clone());
+            r.app.answer(Answer::Save, &r.ctx);
+            assert!(r.app.pending.is_some(), "{next:?} carried on");
+            assert!(r.app.unsaved_error.is_some(), "{next:?} gave no reason");
+            assert!(r.has_edits() && r.app.is_editing("a"), "{next:?}");
+            assert_eq!(r.steps_in("b"), 0, "{next:?}");
+            assert_eq!(r.app.store.list().unwrap().len(), 2, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn save_keeps_the_edits_then_carries_on() {
+        // Import opens a file picker, so it's left out.
+        for next in risky().into_iter().filter(|n| !matches!(n, Next::Import)) {
+            let mut r = rig();
+            r.app.ask_first(next.clone());
+            r.app.answer(Answer::Save, &r.ctx);
+            assert!(r.app.pending.is_none(), "{next:?}");
+            assert_eq!(r.on_disk("a"), r.edited, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn dont_save_leaves_the_file_as_it_was() {
+        for next in risky().into_iter().filter(|n| !matches!(n, Next::Import)) {
+            let mut r = rig();
+            r.app.ask_first(next.clone());
+            r.app.answer(Answer::DontSave, &r.ctx);
+            assert!(r.app.pending.is_none(), "{next:?}");
+            assert_eq!(r.on_disk("a"), r.saved, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn converting_another_preset_converts_that_one() {
+        for answer in [Answer::Save, Answer::DontSave] {
+            let mut r = rig();
+            r.app.ask_first(Next::ToMath("b".into(), Style::Lines));
+            r.app.answer(answer, &r.ctx);
+            assert!(r.steps_in("b") > 0, "{answer:?}");
+            assert_eq!(r.steps_in("a"), 0, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn removing_jitter_from_another_preset_smooths_that_one() {
+        let mut r = rig();
+        r.app
+            .ask_first(Next::RemoveJitter("b".into(), Smoothing::Strong));
+        r.app.answer(Answer::Save, &r.ctx);
+        let view = r.app.amend.as_ref().unwrap();
+        assert!(view.preset == "b" && view.is_dirty());
+        assert_eq!(r.on_disk("a"), r.edited);
+    }
+
+    #[test]
+    fn a_preset_that_wont_open_doesnt_get_another_changed_instead() {
+        let b = || "b".to_string();
+        for next in [
+            Next::ToMath(b(), Style::Lines),
+            Next::RemoveJitter(b(), Smoothing::Strong),
+            Next::Open(b()),
+        ] {
+            let mut r = rig();
+            std::fs::write(r.root.join("presets/b/preset.toml"), "not toml [").unwrap();
+            r.app.ask_first(next.clone());
+            r.app.answer(Answer::DontSave, &r.ctx);
+            assert!(r.has_edits() && r.app.is_editing("a"), "{next:?}");
+            assert_eq!(r.steps_in("a"), 0, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn acting_on_the_open_preset_keeps_its_edits_without_asking() {
+        let a = || "a".to_string();
+        for next in [Next::Open(a()), Next::Edit(a()), Next::Record("b".into())] {
+            let mut r = rig();
+            r.app.ask_first(next.clone());
+            assert!(r.app.pending.is_none() && r.has_edits(), "{next:?}");
+        }
+        let mut r = rig();
+        r.app.ask_first(Next::RemoveJitter(a(), Smoothing::Strong));
+        let view = r.app.amend.as_mut().unwrap();
+        view.undo();
+        assert_eq!(*view.current(), r.edited, "one Undo from the smoothing");
+    }
+
+    #[test]
+    fn converting_the_open_preset_stops_if_it_cant_save() {
+        let mut r = rig();
+        r.break_saving();
+        r.app.ask_first(Next::ToMath("a".into(), Style::Lines));
+        assert!(r.has_edits());
+        assert_eq!(r.steps_in("a"), 0);
+    }
+
+    #[test]
+    fn renaming_keeps_edits_and_undo() {
+        let mut r = rig();
+        r.app.renaming = Some(("a".into(), "c".into()));
+        r.app.commit_rename();
+        r.app.sync_amend();
+        assert!(r.has_edits() && r.app.is_editing("c"));
+        r.app.save_unsaved().unwrap();
+        assert_eq!(r.on_disk("c"), r.edited);
+        let view = r.app.amend.as_mut().unwrap();
+        view.undo();
+        assert_eq!(*view.current(), r.saved);
+    }
+
+    #[test]
+    fn renaming_a_part_doesnt_break_the_chain_thats_open() {
+        let mut r = rig();
+        r.app.save_unsaved().unwrap();
+        r.app.chain_selected(&["a".to_string(), "b".to_string()]);
+        let chain = r.app.editing.as_ref().unwrap().name.clone();
+        r.app.renaming = Some(("b".into(), "c".into()));
+        r.app.commit_rename();
+        r.app.editing.as_mut().unwrap().draft.speed = 2.0;
+        r.app.save_changes();
+        assert_eq!(r.app.store.load(&chain).unwrap().chain[1].preset, "c");
+    }
+
+    #[test]
+    fn setting_every_countdown_keeps_edits() {
+        let mut r = rig();
+        r.app.config.timers.play_countdown_secs = 9;
+        r.app.apply_play_countdown();
+        r.app.sync_amend();
+        assert!(r.has_edits());
+        assert_eq!(r.app.editing.as_ref().unwrap().draft.start_delay_secs, 9);
+    }
+
+    #[test]
+    fn a_hotkey_recording_isnt_saved_over_and_edits_go_to_undo() {
+        let mut r = rig();
+        let fresh = wobbly(7);
+        r.app
+            .store
+            .save_recording("a", &Preset::default(), &fresh)
+            .unwrap();
+        r.app.ask_first(Next::New);
+        r.app.recording_finished("a");
+        assert!(r.app.pending.is_none(), "the question no longer applies");
+        let view = r.app.amend.as_mut().unwrap();
+        assert!(!view.is_dirty() && *view.current() == fresh);
+        view.undo();
+        assert!(r.has_edits());
+    }
+
+    #[test]
+    fn a_cancelled_recording_leaves_edits_alone() {
+        let mut r = rig();
+        r.app.recording_finished("a");
+        assert!(r.has_edits());
+    }
+
+    /// Steps with a half-typed duration, which can't be saved.
+    fn rig_with_invalid_settings() -> Rig {
+        let mut r = rig();
+        r.app.save_unsaved().unwrap();
+        r.app.sync_amend();
+        let wait = |duration: &str| follow_core::math::Step::Wait {
+            duration: duration.into(),
+        };
+        r.app.editing.as_mut().unwrap().draft.steps = vec![wait("1s"), wait("5q")];
+        r.app.save_changes();
+        r
+    }
+
+    #[test]
+    fn settings_that_cant_save_arent_dropped_without_asking() {
+        for next in risky() {
+            // This keeps the preset open, with its settings as they are.
+            if matches!(next, Next::Record(_)) {
+                continue;
+            }
+            let mut r = rig_with_invalid_settings();
+            r.app.ask_first(next.clone());
+            assert!(r.app.pending.is_some(), "{next:?} didn't ask");
+            r.app.answer(Answer::Save, &r.ctx);
+            assert!(r.app.unsaved_error.is_some(), "{next:?} carried on");
+            let e = r.app.editing.as_ref().unwrap();
+            assert!(e.name == "a" && e.draft.steps.len() == 2, "{next:?}");
+            assert_eq!(r.app.store.list().unwrap().len(), 2, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn reopening_or_converting_keeps_settings_that_cant_save() {
+        let a = || "a".to_string();
+        for next in [
+            Next::Open(a()),
+            Next::Edit(a()),
+            Next::ToMath(a(), Style::Lines),
+        ] {
+            let mut r = rig_with_invalid_settings();
+            r.app.ask_first(next.clone());
+            let steps = &r.app.editing.as_ref().unwrap().draft.steps;
+            assert_eq!(steps.len(), 2, "{next:?}");
+            assert_eq!(r.steps_in("a"), 0, "{next:?}");
+        }
+        let mut r = rig_with_invalid_settings();
+        r.app.convert_steps();
+        assert_eq!(r.app.editing.as_ref().unwrap().draft.steps.len(), 2);
+    }
+
+    #[test]
+    fn closing_without_saving_settings_that_cant_save_closes() {
+        let mut r = rig_with_invalid_settings();
+        r.app.ask_first(Next::Close);
+        r.app.answer(Answer::DontSave, &r.ctx);
+        let e = r.app.editing.as_ref().unwrap();
+        assert!(e.draft == e.saved, "or closing would ask again, for ever");
+    }
+
+    #[test]
+    fn putting_a_bad_setting_back_lets_save_work_again() {
+        let mut r = rig_with_invalid_settings();
+        r.app.editing.as_mut().unwrap().draft.steps.clear();
+        r.app.save_changes();
+        assert!(r.app.save_unsaved().is_ok());
+    }
+
     #[test]
     fn file_names_become_valid_preset_names() {
         assert_eq!(name_from_path("/tmp/my drawing (2).png"), "my drawing -2");
         assert_eq!(name_from_path("/tmp/tree.png"), "tree");
         assert_eq!(name_from_path(""), "");
+    }
+
+    #[test]
+    fn changing_mouse_mode_updates_the_open_editor() {
+        let mut r = rig();
+        r.app.save_unsaved().unwrap();
+        let mut recording = r.on_disk("a");
+        recording.events.insert(
+            0,
+            follow_core::event::TimedEvent {
+                t: 0,
+                event: follow_core::event::InputEvent::MoveAbs { x: 900, y: 500 },
+            },
+        );
+        r.app
+            .store
+            .save_recording("a", &Preset::default(), &recording)
+            .unwrap();
+        r.app.select("a");
+        r.app.sync_amend();
+        r.app.editing.as_mut().unwrap().draft.mouse_mode = MouseMode::Absolute;
+        r.app.save_changes();
+        r.app.sync_amend();
+        assert!(r.app.amend.as_ref().unwrap().is_fixed());
+    }
+
+    fn shown_text(r: &mut Rig, draw: impl Fn(&mut egui::Ui, &mut Editing)) -> String {
+        let ctx = r.ctx.clone();
+        let e = r.app.editing.as_mut().unwrap();
+        let mut text = String::new();
+        for _ in 0..3 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| draw(ui, e));
+            });
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    text.push_str(t.galley.text());
+                    text.push('|');
+                }
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn hub_window_takes_a_combination_and_settings_then_refuse_its_key() {
+        let mut r = rig();
+        r.app.hub_view.add_for(&r.app.store, &r.app.worker, "b");
+        assert!(r.app.hub_view.is_listening());
+        r.app.worker.shared.lock().unwrap().heard_combo = Some("F13".parse().unwrap());
+        let shared = r.app.worker.shared.lock().unwrap().clone();
+        let ctx = r.ctx.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| r.app.windows(ctx, &shared));
+        assert!(!r.app.hub_view.is_listening());
+        assert!(r.app.worker.shared.lock().unwrap().heard_combo.is_none());
+        let (hub, _) = r.app.store.hub().unwrap();
+        assert_eq!(hub.mappings.len(), 1);
+        assert_eq!(
+            (&*hub.mappings[0].combo, &*hub.mappings[0].preset),
+            ("F13", "b")
+        );
+        assert_eq!(
+            crate::hub_view::HubView::combos_for(&r.app.store, "b"),
+            ["F13"]
+        );
+
+        let f13 = Key::from_name("F13").unwrap();
+        let mut hotkeys = r.app.hotkeys;
+        hotkeys.record = f13;
+        r.app.set_hotkeys(hotkeys);
+        assert_ne!(r.app.hotkeys.record, f13);
+        assert!(r
+            .app
+            .settings_error
+            .as_deref()
+            .is_some_and(|e| e.contains("used by the hub, for b")));
+    }
+
+    #[test]
+    fn esc_in_the_main_window_leaves_edit() {
+        let mut r = rig();
+        r.app.overlay = OverlayMode::Edit;
+        let key = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![key],
+            ..Default::default()
+        };
+        let _ = r.ctx.run(input, |ctx| r.app.global_shortcuts(ctx, false));
+        assert_eq!(r.app.overlay, OverlayMode::Off);
+    }
+
+    #[test]
+    fn del_only_deletes_a_preset_when_the_list_was_clicked_last() {
+        let mut r = rig();
+        let press_delete = |r: &mut Rig| {
+            let key = egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let input = egui::RawInput {
+                events: vec![key],
+                ..Default::default()
+            };
+            let _ = r.ctx.run(input, |ctx| r.app.global_shortcuts(ctx, false));
+        };
+        press_delete(&mut r);
+        assert!(
+            r.app.confirm_delete.is_none(),
+            "it was meant for the Editor"
+        );
+        r.app.list_focused = true;
+        press_delete(&mut r);
+        assert!(r.app.confirm_delete.is_some());
+    }
+
+    #[test]
+    fn del_in_the_template_manager_never_reaches_the_presets() {
+        let mut r = rig();
+        r.app.list_focused = true;
+        r.app.manager.focused = true;
+        let key = egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![key],
+            ..Default::default()
+        };
+        let _ = r.ctx.run(input, |ctx| r.app.global_shortcuts(ctx, false));
+        assert!(r.app.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn absolute_steps_arent_offered_a_switch_that_breaks_them() {
+        let mut r = rig();
+        let e = r.app.editing.as_mut().unwrap();
+        e.draft.mouse_mode = MouseMode::Absolute;
+        e.draft.steps = vec![follow_core::math::Step::MoveTo { x: 5, y: 5 }];
+        let store = PresetStore::new(r.root.clone());
+        let text = shown_text(&mut r, |ui, e| {
+            math_ui(ui, e, &store, false, true);
+        });
+        assert!(!text.contains("switch to it"), "{text}");
     }
 }

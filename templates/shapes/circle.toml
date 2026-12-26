@@ -1,0 +1,11 @@
+format = 1
+description = "A circle 240 across, drawn clockwise from its right-hand side, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "3000ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "circle", radius = 120, duration = "3s" },
+  ] },
+]

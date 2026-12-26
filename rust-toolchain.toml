@@ -1,0 +1,6 @@
+# rustup uses this Rust here, so every device builds with the same one.
+# To change it, change rust-version in Cargo.toml too.
+[toolchain]
+channel = "1.88.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

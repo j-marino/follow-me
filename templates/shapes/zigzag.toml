@@ -1,0 +1,16 @@
+format = 1
+description = "A zigzag 360 long, drawn from left to right, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2004ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 60, dy = -80, duration = "334ms" },
+    { action = "line", dx = 60, dy = 80, duration = "334ms" },
+    { action = "line", dx = 60, dy = -80, duration = "334ms" },
+    { action = "line", dx = 60, dy = 80, duration = "334ms" },
+    { action = "line", dx = 60, dy = -80, duration = "334ms" },
+    { action = "line", dx = 60, dy = 80, duration = "334ms" },
+  ] },
+]

@@ -1,0 +1,15 @@
+format = 1
+description = "A pentagon, drawn from its top corner, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2549ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 124, dy = 90, duration = "511ms" },
+    { action = "line", dx = -48, dy = 145, duration = "510ms" },
+    { action = "line", dx = -152, dy = 0, duration = "507ms" },
+    { action = "line", dx = -48, dy = -145, duration = "510ms" },
+    { action = "line", dx = 124, dy = -90, duration = "511ms" },
+  ] },
+]

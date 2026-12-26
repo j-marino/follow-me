@@ -80,7 +80,8 @@ fn trim_keeps_a_backup_and_export_import_round_trips() {
             .unwrap()
             .lines()
             .count(),
-        3
+        // The header, both presses and both releases: nothing's left held.
+        5
     );
 
     let file = tmp.path().join("tabs.json");
@@ -251,4 +252,48 @@ fn image_command_validates_its_options() {
         &["image", "pic", bad.to_str().unwrap(), "--at", "nowhere"],
     );
     assert!(!out.status.success());
+}
+
+#[test]
+fn trim_refuses_what_doesnt_play_from_the_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    preset(tmp.path(), "part");
+    let steps = "[[steps]]\naction = \"wait\"\nduration = \"1s\"\n";
+    let chain = "[[chain]]\npreset = \"part\"\n";
+    for (name, plays) in [("chain", chain), ("steps", steps)] {
+        preset(tmp.path(), name);
+        let dir = tmp.path().join("presets").join(name);
+        fs::write(dir.join("preset.toml"), plays).unwrap();
+        let trim = run(tmp.path(), &["trim", name, "--start", "1ms"]);
+        assert!(!trim.status.success(), "{name}");
+        let kept = fs::read_to_string(dir.join("recording.jsonl")).unwrap();
+        assert_eq!(kept, TAB_MACRO, "{name}");
+    }
+}
+
+#[test]
+fn an_import_nested_too_deeply_is_an_error_not_a_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nest = format!("{{{}=", ["a"; 79].join("."));
+    let toml = format!("steps=[{}1{}]", nest.repeat(78), "}".repeat(78));
+    let file = tmp.path().join("deep.json");
+    fs::write(
+        &file,
+        format!(r#"{{"format":1,"name":"deep","preset":"{toml}","recording":""}}"#),
+    )
+    .unwrap();
+    let import = run(tmp.path(), &["import", file.to_str().unwrap()]);
+    assert_eq!(import.status.code(), Some(1), "{}", stderr(&import));
+}
+
+#[test]
+fn a_trim_that_changes_nothing_keeps_the_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    preset(tmp.path(), "tabs");
+    let first = run(tmp.path(), &["trim", "tabs", "--end", "2ms"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let again = run(tmp.path(), &["trim", "tabs", "--end", "1m"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let backup = tmp.path().join("presets/tabs/recording.jsonl.bak");
+    assert_eq!(fs::read_to_string(backup).unwrap(), TAB_MACRO);
 }

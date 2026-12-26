@@ -1,0 +1,64 @@
+recording = "recording.jsonl"
+mouse_mode = "relative"
+speed = 1.0
+start_delay_secs = 3
+mouse_correction = "none"
+
+[repeat]
+mode = "count"
+count = 1
+gap_ms = 0
+
+[safety]
+on_user_input = "abort"
+resume = "rest"
+resume_after = "3s"
+reverse_input = false
+max_runtime = "2h"
+
+[vary]
+timing_ms = 0
+mouse = 0
+
+[[steps]]
+action = "together"
+
+[[steps.steps]]
+action = "hold"
+keys = []
+buttons = ["left"]
+duration = "4756ms"
+
+[[steps.steps]]
+action = "repeat"
+count = 1
+
+[[steps.steps.steps]]
+action = "line"
+dx = 88.0
+dy = 271.0
+duration = "950ms"
+
+[[steps.steps.steps]]
+action = "line"
+dx = -231.0
+dy = -167.0
+duration = "951ms"
+
+[[steps.steps.steps]]
+action = "line"
+dx = 286.0
+dy = 0.0
+duration = "954ms"
+
+[[steps.steps.steps]]
+action = "line"
+dx = -231.0
+dy = 167.0
+duration = "951ms"
+
+[[steps.steps.steps]]
+action = "line"
+dx = 88.0
+dy = -271.0
+duration = "950ms"
