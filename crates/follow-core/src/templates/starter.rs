@@ -59,7 +59,6 @@ impl TemplateStore {
         files::create_root(&self.root)?;
         for (id, text) in set {
             let id = Id::parse(id)?;
-            // Whatever has that name already is the user's, so it stays.
             let Ok(None) = self.find(&id) else {
                 continue;
             };
@@ -74,7 +73,7 @@ impl TemplateStore {
                 }
             }
         }
-        // Last, so that a copy that was cut short is finished next time.
+        // Last, so a copy cut short is finished next time.
         match Draft::write(&self.root, MARKER_TEXT.as_bytes())?.put(&marker) {
             Err(e) if fs::symlink_metadata(&marker).is_err() => Err(e),
             _ => Ok(()),

@@ -15,8 +15,7 @@ fn hidden(c: char) -> bool {
         || matches!(c, '\u{200b}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
 }
 
-/// `text` on one line, with anything hidden written out, so that a file can't
-/// send escapes to a terminal or disguise what it says.
+/// `text` on one line, with anything hidden written out.
 pub fn shown(text: &str) -> String {
     text.chars()
         .map(|c| {

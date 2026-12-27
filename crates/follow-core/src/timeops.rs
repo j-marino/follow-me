@@ -18,14 +18,13 @@ const SAFE_STEP: i64 = 5;
 pub enum Join {
     /// Straight on, from wherever the pointer is.
     Meet,
-    /// A homed script first travels from the corner, as one jump gets
+    /// A homed script first travels from the corner, as one jump would be
     /// accelerated or clamped.
     Travel { counts_per_sec: f64 },
 }
 
 impl Join {
-    /// How trimming a script's start joins on. `play_speed` is the preset's
-    /// Speed, which the travel is played at too.
+    /// `play_speed` is the preset's Speed, which the travel is played at too.
     pub fn for_trim(recording: &Recording, mode: MouseMode, play_speed: f64) -> Join {
         let homes = recording.header.homed
             && mode == MouseMode::Absolute
@@ -38,10 +37,7 @@ impl Join {
             Join::Meet
         }
     }
-}
 
-impl Join {
-    /// How much time travelling to `to` adds.
     pub fn lead_to(self, to: (i64, i64)) -> u64 {
         match self {
             Join::Meet => 0,
@@ -77,9 +73,7 @@ impl Piece {
 /// What happens past the last piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tail {
-    /// Nothing's there any more.
     Clamp,
-    /// Moved along with the end.
     Shift,
 }
 
@@ -133,44 +127,44 @@ impl Stage {
     }
 }
 
-/// Where an edit moved each time and event. Times inside something cut out go
-/// to where it was cut.
+/// Where an edit moved each time and event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeMap {
     stages: Vec<Stage>,
 }
 
 impl TimeMap {
-    /// Where a range starting at `t` now starts. Where time was added at `t`,
-    /// this is after it.
+    /// Where time was added at `t`, this is after it.
     pub fn map_start(&self, t: u64) -> u64 {
         self.stages.iter().fold(t, |t, s| s.map_start(t))
     }
 
-    /// Where a range ending at `t` now ends. Where time was added at `t`, this
-    /// is before it.
+    /// Where time was added at `t`, this is before it.
     pub fn map_end(&self, t: u64) -> u64 {
         self.stages.iter().fold(t, |t, s| s.map_end(t))
     }
 
-    /// Where an event went, if it's still there. Movement skipped over becomes
-    /// the point it starts from, or the last step of the travel across.
+    /// Movement cut out maps to the last step of the travel across, if any.
     pub fn event(&self, old: usize) -> Option<usize> {
         self.stages
             .iter()
             .try_fold(old, |i, s| s.events.get(i).copied().flatten())
     }
 
-    /// Time added to travel from the corner before a trimmed start.
     pub fn lead(&self) -> u64 {
         self.stages.first().map_or(0, |s| s.lead)
     }
 
-    /// This edit, then `next`, made on what this one gave.
-    pub fn then(&self, next: &TimeMap) -> TimeMap {
-        let mut stages = self.stages.clone();
-        stages.extend(next.stages.iter().cloned());
-        TimeMap { stages }
+    /// This map, then `next`. It takes both, so chaining many edits doesn't copy
+    /// the stages before each one again.
+    pub fn then(mut self, next: TimeMap) -> TimeMap {
+        self.stages.extend(next.stages);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stages_len(&self) -> usize {
+        self.stages.len()
     }
 
     fn one(stage: Stage) -> TimeMap {
@@ -180,12 +174,10 @@ impl TimeMap {
     }
 }
 
-/// A map that moves no time and keeps every event where it is.
 pub fn identity_map(events: usize) -> TimeMap {
     TimeMap::one(Stage::identity(events))
 }
 
-/// A map that moves no time, with events renumbered as given.
 pub(crate) fn index_map(events: Vec<Option<usize>>) -> TimeMap {
     TimeMap::one(Stage {
         events,
@@ -203,23 +195,19 @@ impl Edit {
     fn unchanged(recording: &Recording) -> Edit {
         Edit {
             recording: recording.clone(),
-            map: TimeMap::one(Stage::identity(recording.events.len())),
+            map: identity_map(recording.events.len()),
         }
     }
 }
 
-/// Where time is added or taken away, and so whether the events at that
-/// microsecond move.
+/// Where time is added or taken away: before or after the events at that time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
-    /// Events at this time move.
     Before(u64),
-    /// Events at this time stay.
     After(u64),
 }
 
 impl At {
-    /// The first time that moves.
     fn first_moved(self) -> u64 {
         match self {
             At::Before(t) => t,
@@ -228,25 +216,21 @@ impl At {
     }
 }
 
-/// What a cut leaves.
+/// Whether a cut closes up time or leaves a wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gap {
-    /// Later events move earlier.
     Close,
-    /// A wait as long as what was cut.
     Leave,
 }
 
-/// What slowing down does to movement that was continuous.
+/// Whether slowing down fills out movement that was continuous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Subdivide {
     None,
-    /// Points every 8 ms along the same line, where gaps grew past 16 ms.
     Fill,
 }
 
-/// Keeps a range, exactly as long as the range. One ending at or past the
-/// duration includes the events at the very end, and past it adds a wait.
+/// Keeps only a range.
 pub fn trim(recording: &Recording, kept: &Range<u64>, join: Join) -> Result<Edit> {
     ensure!(
         kept.start < recording.duration_us(),
@@ -287,7 +271,6 @@ pub fn trim(recording: &Recording, kept: &Range<u64>, join: Join) -> Result<Edit
     })
 }
 
-/// Adds a wait. Nothing held changes, so a hold across it just lasts longer.
 pub fn insert_time(recording: &Recording, at: At, len: u64) -> Result<Edit> {
     let duration = recording.duration_us();
     let from = at.first_moved();
@@ -337,8 +320,94 @@ pub fn insert_time(recording: &Recording, at: At, len: u64) -> Result<Edit> {
     })
 }
 
-/// Moves everything from `at` on by `delta`. Going earlier only closes time
-/// with nothing in it, so no two events come to share a time.
+/// Adds time before each of several old times at once: the same recording, and
+/// a map that goes to the same places, as [`insert_time`] with `At::Before` at
+/// each one in turn from the latest, each at where its time has moved to, but
+/// in one pass over the script. Each is `(old time, length)`.
+pub(crate) fn insert_times(recording: &Recording, at: &[(u64, u64)]) -> Result<Edit> {
+    let mut at: Vec<(u64, u64)> = at.iter().copied().filter(|&(_, len)| len > 0).collect();
+    if at.is_empty() {
+        return Ok(Edit::unchanged(recording));
+    }
+    at.sort_unstable_by_key(|&(t, _)| t);
+    // Adding at the same time twice adds both.
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(at.len());
+    for (t, len) in at {
+        match merged.last_mut() {
+            Some(last) if last.0 == t => last.1 += len,
+            _ => merged.push((t, len)),
+        }
+    }
+    let duration = recording.duration_us();
+    ensure!(
+        merged
+            .last()
+            .is_some_and(|&(t, _)| t <= duration.saturating_add(1)),
+        "that's past the end of the script"
+    );
+    let total = merged
+        .iter()
+        .try_fold(0u64, |sum, &(_, len)| sum.checked_add(len));
+    let length = total
+        .and_then(|total| duration.checked_add(total))
+        .filter(|l| *l <= MAX_LENGTH_US)
+        .context("the script would be too long")?;
+
+    let mut next = 0;
+    let mut shift = 0;
+    let timed = recording
+        .events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            while next < merged.len() && merged[next].0 <= e.t {
+                shift += merged[next].1;
+                next += 1;
+            }
+            (
+                TimedEvent {
+                    t: e.t + shift,
+                    event: e.event,
+                },
+                Some(i),
+            )
+        })
+        .collect();
+    let (recording, events) = finish(recording, timed, length);
+
+    // Between the times, everything moves by what was added before it. Added
+    // time is a piece of no length, as in `insert_time`.
+    let mut pieces = Vec::with_capacity(merged.len() * 2);
+    let (mut from, mut shift) = (0, 0);
+    for &(t, len) in &merged {
+        pieces.push(Piece {
+            from,
+            to: t,
+            new_from: from + shift,
+            new_to: t + shift,
+        });
+        shift += len;
+        pieces.push(Piece {
+            from: t,
+            to: t,
+            new_from: t + shift,
+            new_to: t + shift,
+        });
+        from = t;
+    }
+    let stage = Stage {
+        pieces,
+        tail: Tail::Shift,
+        lead: 0,
+        events,
+    };
+    Ok(Edit {
+        recording,
+        map: TimeMap::one(stage),
+    })
+}
+
+/// Moves everything from `at` on by `delta`. Going earlier only closes empty time.
 pub fn ripple(recording: &Recording, at: At, delta: i64) -> Result<Edit> {
     if delta >= 0 {
         return insert_time(recording, at, delta as u64);
@@ -391,20 +460,14 @@ pub fn ripple(recording: &Recording, at: At, delta: i64) -> Result<Edit> {
     })
 }
 
-/// Removes a range. What was held going in is let go where it was cut, and
-/// what was held coming out is pressed there, after any travel, except what
-/// stayed held right through. A press let go exactly where the rest begins is
-/// neither pressed nor let go, as that would be a click.
-///
-/// With `Join::Travel`, relative movement that was cut out is made up with a
-/// slow line, so what follows stays where it was. Absolute movement always
-/// jumps to the last position cut out.
+/// Removes a range, letting go of what was held going in and pressing what's
+/// held coming out, unless held right through. `Join::Travel` makes up
+/// relative movement cut out with a slow line.
 pub fn cut(recording: &Recording, range: &Range<u64>, gap: Gap, join: Join) -> Result<Edit> {
     cut_many(recording, std::slice::from_ref(range), gap, join)
 }
 
-/// [`cut`] for several ranges at once, in order and apart, in one pass over
-/// the script however many there are.
+/// [`cut`] for several ranges at once, in order and apart, in one pass.
 pub fn cut_many(
     recording: &Recording,
     ranges: &[Range<u64>],
@@ -412,21 +475,13 @@ pub fn cut_many(
     join: Join,
 ) -> Result<Edit> {
     let duration = recording.duration_us();
-    ensure!(!ranges.is_empty(), "there's nothing to cut");
-    for (i, range) in ranges.iter().enumerate() {
-        ensure!(range.end > range.start, "the end must be after the start");
-        ensure!(range.start < duration, "that's past the end of the script");
-        if let Some(next) = ranges.get(i + 1) {
-            ensure!(
-                range.end <= next.start,
-                "the ranges must be in order and apart"
-            );
-        }
-    }
-    ensure!(
-        ranges[0].start > 0 || ranges[0].end < duration,
-        "that would cut the whole script"
-    );
+    // Ranges that meet would let go and press again at the same moment: a tap.
+    check_ranges(
+        ranges.iter(),
+        duration,
+        "there's nothing to cut",
+        Meeting::Refused,
+    )?;
     let ev = &recording.events;
     let at = |t: u64, event: InputEvent| TimedEvent { t, event };
     let mut timed: Vec<(TimedEvent, Option<usize>)> = Vec::with_capacity(ev.len() + 16);
@@ -451,7 +506,7 @@ pub fn cut_many(
         for (i, e) in ev.iter().enumerate().take(first).skip(next) {
             track(&mut held, e.event);
             if !skip.contains(&i) {
-                timed.push((at((e.t as i64 + delta) as u64, e.event), Some(i)));
+                timed.push((shifted(e, delta), Some(i)));
             }
         }
         skip.clear();
@@ -478,7 +533,6 @@ pub fn cut_many(
             }
         }
         let after_held = &held;
-        // Held right through: down before, down after, and never let go between.
         let through = |down: &InputEvent| {
             before_held.contains(down)
                 && after_held.contains(down)
@@ -492,7 +546,7 @@ pub fn cut_many(
         let lead = travel.last().map_or(0, |e| e.t);
         let end = range.end.min(duration);
         let cut_len = end - range.start;
-        // Leaving a gap with travel crosses it with every button up, as Rub out.
+        // As Rub out does: `leaving_a_gap_crosses_it_with_buttons_up`.
         let crossing = gap == Gap::Leave && !travel.is_empty();
         if gap == Gap::Leave {
             ensure!(
@@ -507,8 +561,8 @@ pub fn cut_many(
             Gap::Leave => (end, end, end),
         };
 
-        // A release exactly where the rest begins, before anything's pressed or
-        // scrolled there, cancels pressing it at the join.
+        // A release exactly where the rest begins cancels pressing it at the
+        // join, as that would be a click: `a_release_where_the_rest_begins_isnt_a_click`.
         let rest_end = ranges
             .get(k + 1)
             .map_or(ev.len(), |r| ev.partition_point(|e| e.t < r.start));
@@ -583,11 +637,10 @@ pub fn cut_many(
     }
     for (i, e) in ev.iter().enumerate().skip(next) {
         if !skip.contains(&i) {
-            timed.push((at((e.t as i64 + delta) as u64, e.event), Some(i)));
+            timed.push((shifted(e, delta), Some(i)));
         }
     }
 
-    // A cut to the end closes what's left after its join; Leave adds nothing.
     let length = (duration as i64 + delta) as u64;
     let (recording, events) = finish(recording, timed, length);
     if pieces.is_empty() {
@@ -614,9 +667,8 @@ pub fn cut_many(
     })
 }
 
-/// Makes a range `len` long, moving what follows with it. Equal times stay
-/// equal and different ones different, so it's refused if the range can't
-/// hold them all. What's held doesn't change.
+/// Makes a range `len` long, moving what follows with it. Refused if it can't
+/// keep equal times equal and different ones different.
 pub fn retime(
     recording: &Recording,
     range: &Range<u64>,
@@ -626,24 +678,24 @@ pub fn retime(
     retime_many(recording, &[(range.clone(), len)], subdivide)
 }
 
-/// [`retime`] for several ranges at once, each to its own length, in order and
-/// apart, in one pass over the script.
+/// [`retime`] for several ranges at once, each to its own length.
 pub fn retime_many(
     recording: &Recording,
     changes: &[(Range<u64>, u64)],
     subdivide: Subdivide,
 ) -> Result<Edit> {
     let duration = recording.duration_us();
-    ensure!(!changes.is_empty(), "there's nothing to change");
+    // Unlike cutting, ranges that meet can't tap what's held, and give each
+    // side of a point its own speed.
+    check_ranges(
+        changes.iter().map(|(r, _)| r),
+        duration,
+        "there's nothing to change",
+        Meeting::Allowed,
+    )?;
     for (i, (range, len)) in changes.iter().enumerate() {
-        ensure!(range.end > range.start, "the end must be after the start");
-        ensure!(range.start < duration, "that's past the end of the script");
         ensure!(*len > 0, "the new length must be more than nothing");
-        if let Some((next, _)) = changes.get(i + 1) {
-            ensure!(
-                range.end <= next.start,
-                "the ranges must be in order and apart"
-            );
+        if i + 1 < changes.len() {
             ensure!(
                 range.end < duration,
                 "only the last range can reach the end"
@@ -695,7 +747,6 @@ pub fn retime_many(
                 times[i].max(times[i - 1] + 1)
             };
         }
-        // Events at the very end of a range that ends the script stay at its end.
         let cap = if to_end { start + len } else { start + len - 1 };
         for i in (0..times.len()).rev() {
             let limit = match times.get(i + 1) {
@@ -770,6 +821,34 @@ pub fn retime_many(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meeting {
+    Allowed,
+    Refused,
+}
+
+fn check_ranges<'a>(
+    mut ranges: impl Iterator<Item = &'a Range<u64>>,
+    duration: u64,
+    nothing: &str,
+    meeting: Meeting,
+) -> Result<()> {
+    let mut range = ranges.next().with_context(|| nothing.to_owned())?;
+    loop {
+        ensure!(range.end > range.start, "the end must be after the start");
+        ensure!(range.start < duration, "that's past the end of the script");
+        let Some(next) = ranges.next() else {
+            return Ok(());
+        };
+        let apart = match meeting {
+            Meeting::Allowed => range.end <= next.start,
+            Meeting::Refused => range.end < next.start,
+        };
+        ensure!(apart, "the ranges must be in order and apart");
+        range = next;
+    }
+}
+
 fn shifted(e: &TimedEvent, delta: i64) -> TimedEvent {
     TimedEvent {
         t: (e.t as i64 + delta) as u64,
@@ -778,7 +857,7 @@ fn shifted(e: &TimedEvent, delta: i64) -> TimedEvent {
 }
 
 /// The fastest relative movement in a range, in counts a second over any
-/// 40 ms: past about 600, Windows may accelerate it.
+/// 40 ms. See [`SAFE_RELATIVE_SPEED`].
 pub fn fastest_motion(recording: &Recording, range: &Range<u64>) -> f64 {
     const WINDOW_US: u64 = 40_000;
     // Each move's counts were made over the time since the one before. The
@@ -826,7 +905,7 @@ pub fn fastest_motion(recording: &Recording, range: &Range<u64>) -> f64 {
     most / (WINDOW_US as f64 / 1e6)
 }
 
-/// Longest a script can be made, so times can't overflow: about 11 days.
+/// About 11 days, so times can't overflow.
 const MAX_LENGTH_US: u64 = 1_000_000_000_000;
 /// Motion this close together was one continuous movement.
 const FILL_WAS_CONTINUOUS_US: u64 = 32_000;
@@ -838,6 +917,8 @@ const FILL_EVERY_US: u64 = 8_000;
 /// the pointer, or `None` where it can't be.
 fn fill(from: InputEvent, to: InputEvent, parts: u64) -> Option<Vec<InputEvent>> {
     let parts = parts.clamp(1, 10_000) as i64;
+    let part =
+        |total: i64, j: i64, parts: i64| (total as f64 * j as f64 / parts as f64).round() as i64;
     match (from, to) {
         (InputEvent::MoveRel { .. }, InputEvent::MoveRel { dx, dy }) => {
             let (dx, dy) = (i64::from(dx), i64::from(dy));
@@ -846,11 +927,10 @@ fn fill(from: InputEvent, to: InputEvent, parts: u64) -> Option<Vec<InputEvent>>
             if parts <= 1 {
                 return None;
             }
-            let part = |total: i64, j: i64| (total as f64 * j as f64 / parts as f64).round() as i64;
             let mut sent = (0, 0);
-            let steps = (1..=parts)
+            let steps: Vec<InputEvent> = (1..=parts)
                 .map(|j| {
-                    let at = (part(dx, j), part(dy, j));
+                    let at = (part(dx, j, parts), part(dy, j, parts));
                     let step = InputEvent::MoveRel {
                         dx: (at.0 - sent.0) as i32,
                         dy: (at.1 - sent.1) as i32,
@@ -858,20 +938,17 @@ fn fill(from: InputEvent, to: InputEvent, parts: u64) -> Option<Vec<InputEvent>>
                     sent = at;
                     step
                 })
-                .filter(|e| *e != InputEvent::MoveRel { dx: 0, dy: 0 })
-                .collect::<Vec<_>>();
-            // Where the counts run out first, the last step must still be the
-            // event itself, at its time.
-            (steps.len() as i64 == parts).then_some(steps)
+                .collect();
+            debug_assert!(!steps.contains(&InputEvent::MoveRel { dx: 0, dy: 0 }));
+            Some(steps)
         }
         (InputEvent::MoveAbs { x: x0, y: y0 }, InputEvent::MoveAbs { x, y }) => {
             let (dx, dy) = (i64::from(x) - i64::from(x0), i64::from(y) - i64::from(y0));
-            let part = |total: i64, j: i64| (total as f64 * j as f64 / parts as f64).round() as i64;
             Some(
                 (1..=parts)
                     .map(|j| InputEvent::MoveAbs {
-                        x: (i64::from(x0) + part(dx, j)) as i32,
-                        y: (i64::from(y0) + part(dy, j)) as i32,
+                        x: (i64::from(x0) + part(dx, j, parts)) as i32,
+                        y: (i64::from(y0) + part(dy, j, parts)) as i32,
                     })
                     .collect(),
             )
@@ -880,9 +957,131 @@ fn fill(from: InputEvent, to: InputEvent, parts: u64) -> Option<Vec<InputEvent>>
     }
 }
 
-/// The recording, without end markers except one at `length` where it's
-/// needed: where nothing else ends there, or only movement does, which a
-/// mouse mode may drop. Also where each old event went.
+/// How a pinned script reaches its screen positions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pin {
+    /// Where the system can place the pointer (Windows).
+    Absolute,
+    /// Relative moves from the desktop's top-left `corner`, where absolute mode
+    /// homes (Linux).
+    Homed {
+        corner: (i32, i32),
+        counts_per_sec: f64,
+    },
+}
+
+/// Makes a relative script play where the overlay shows it: its start at `at`,
+/// in desktop pixels, with each mouse count `scale` pixels. Positions it had
+/// are where it was recorded, so they're left out.
+pub fn pin(recording: &Recording, at: (f64, f64), scale: f64, how: Pin) -> Result<Edit> {
+    ensure!(!recording.events.is_empty(), "there's nothing to pin");
+    ensure!(
+        at.0.is_finite() && at.1.is_finite() && scale.is_finite() && scale > 0.0,
+        "the place shown isn't a real one"
+    );
+    let (origin, travel, homed) = match how {
+        Pin::Absolute => ((0.0, 0.0), Vec::new(), false),
+        Pin::Homed {
+            corner,
+            counts_per_sec,
+        } => {
+            let origin = (f64::from(corner.0), f64::from(corner.1));
+            let from_corner = (
+                (at.0 - origin.0).round() as i64,
+                (at.1 - origin.1).round() as i64,
+            );
+            ensure!(
+                from_corner.0 >= 0 && from_corner.1 >= 0,
+                "it starts off the screen, so can't be pinned there"
+            );
+            let travel = safe_travel(from_corner.0, from_corner.1, counts_per_sec)?;
+            (origin, travel, true)
+        }
+    };
+    let lead = travel.last().map_or(0, |e| e.t);
+    let length = recording
+        .duration_us()
+        .checked_add(lead)
+        .filter(|l| *l <= MAX_LENGTH_US)
+        .context("the script would be too long")?;
+    // From the running total, so rounding never adds up.
+    let (mut total, mut sent) = ((0i64, 0i64), None);
+    let place = |total: (i64, i64)| {
+        (
+            (at.0 - origin.0 + total.0 as f64 * scale).round() as i64,
+            (at.1 - origin.1 + total.1 as f64 * scale).round() as i64,
+        )
+    };
+    let start = place((0, 0));
+    ensure!(
+        i32::try_from(start.0).is_ok() && i32::try_from(start.1).is_ok(),
+        "that's too far off the screen"
+    );
+    let mut timed: Vec<(TimedEvent, Option<usize>)> =
+        travel.into_iter().map(|e| (e, None)).collect();
+    if !homed {
+        timed.push((
+            TimedEvent {
+                t: 0,
+                event: InputEvent::MoveAbs {
+                    x: start.0 as i32,
+                    y: start.1 as i32,
+                },
+            },
+            None,
+        ));
+    }
+    for (i, e) in recording.events.iter().enumerate() {
+        let event = match e.event {
+            InputEvent::MoveAbs { .. } => continue,
+            InputEvent::MoveRel { dx, dy } => {
+                total = (total.0 + i64::from(dx), total.1 + i64::from(dy));
+                let to = place(total);
+                let from = sent.replace(to).unwrap_or(start);
+                let fits = |v: i64| i32::try_from(v).ok();
+                let moved = if homed {
+                    fits(to.0 - from.0)
+                        .zip(fits(to.1 - from.1))
+                        .map(|(dx, dy)| InputEvent::MoveRel { dx, dy })
+                } else {
+                    fits(to.0)
+                        .zip(fits(to.1))
+                        .map(|(x, y)| InputEvent::MoveAbs { x, y })
+                };
+                moved.context("it goes too far off the screen")?
+            }
+            event => event,
+        };
+        timed.push((
+            TimedEvent {
+                t: e.t + lead,
+                event,
+            },
+            Some(i),
+        ));
+    }
+    let (mut out, events) = finish(recording, timed, length);
+    out.header.homed = homed;
+    let stage = Stage {
+        pieces: vec![Piece {
+            from: 0,
+            to: 0,
+            new_from: lead,
+            new_to: lead,
+        }],
+        tail: Tail::Shift,
+        lead,
+        events,
+    };
+    Ok(Edit {
+        recording: out,
+        map: TimeMap::one(stage),
+    })
+}
+
+/// The recording, with an end marker only at `length`, where nothing else
+/// ends there or only movement does, which a mouse mode may drop. Also where
+/// each old event went.
 fn finish(
     old: &Recording,
     timed: Vec<(TimedEvent, Option<usize>)>,
@@ -900,16 +1099,16 @@ fn finish(
         events.push(e);
     }
     debug_assert!(events.windows(2).all(|w| w[0].t <= w[1].t));
-    if events
-        .last()
-        .is_none_or(|e: &TimedEvent| e.t < length || e.event.is_motion())
-    {
+    let needed = match events.last() {
+        None => length > 0,
+        Some(e) => e.t < length || e.event.is_motion(),
+    };
+    if needed {
         events.push(TimedEvent {
             t: length,
             event: InputEvent::END_MARKER,
         });
     }
-    // The old end marker is the new one, where it ended the script.
     if let (Some(last), Some(new_last)) =
         (old.events.len().checked_sub(1), events.len().checked_sub(1))
     {
@@ -951,6 +1150,7 @@ fn safe_travel(x: i64, y: i64, counts_per_sec: f64) -> Result<Vec<TimedEvent>> {
     let steps = (furthest as u64).div_ceil((SAFE_STEP - 1) as u64);
     let distance = (x as f64).hypot(y as f64);
     let took = (distance / counts_per_sec * 1e6).ceil() as u64;
+    ensure!(took <= MAX_LENGTH_US, "the script would be too long");
     let every = took.div_ceil(steps).max(MOTION_INTERVAL_US / 2);
     let mut sent = (0i64, 0i64);
     let mut out = Vec::new();
@@ -1081,17 +1281,37 @@ mod tests {
         r.events.iter().map(|e| (e.t, e.event)).collect()
     }
 
+    /// Where relative movement takes the pointer in all.
+    fn net(r: &Recording) -> (i64, i64) {
+        r.events.iter().fold((0, 0), |(x, y), e| match e.event {
+            InputEvent::MoveRel { dx, dy } => (x + i64::from(dx), y + i64::from(dy)),
+            _ => (x, y),
+        })
+    }
+
+    /// The same place, after time added before it.
+    fn later(at: At, by: u64) -> At {
+        match at {
+            At::Before(t) => At::Before(t + by),
+            At::After(t) => At::After(t + by),
+        }
+    }
+
+    /// What's held after `events`, in a set order.
+    fn held_after(events: &[TimedEvent]) -> Vec<InputEvent> {
+        let mut held = Vec::new();
+        events.iter().for_each(|e| track(&mut held, e.event));
+        held.sort_by_key(|e| format!("{e:?}"));
+        held
+    }
+
     #[test]
     fn inserting_and_closing_time_undo_each_other() {
         let r = walk();
         for at in [At::Before(505_000), At::After(500_000), At::Before(0)] {
             let wider = insert_time(&r, at, 250_000).unwrap();
             assert_eq!(wider.recording.duration_us(), r.duration_us() + 250_000);
-            let back = match at {
-                At::Before(t) => At::Before(t + 250_000),
-                At::After(t) => At::After(t + 250_000),
-            };
-            let again = ripple(&wider.recording, back, -250_000).unwrap();
+            let again = ripple(&wider.recording, later(at, 250_000), -250_000).unwrap();
             assert_eq!(again.recording, r, "{at:?}");
         }
     }
@@ -1226,21 +1446,45 @@ mod tests {
     }
 
     #[test]
+    fn cutting_the_whole_script_leaves_it_empty() {
+        let r = made(vec![
+            (100_000, ctrl(true)),
+            (200_000, key(true)),
+            (500_000, key(false)),
+            (600_000, ctrl(false)),
+        ]);
+        let all = 0..r.duration_us();
+        let closed = cut(&r, &all, Gap::Close, Join::Meet).unwrap();
+        assert!(
+            closed.recording.events.is_empty(),
+            "{:?}",
+            events(&closed.recording)
+        );
+        assert_eq!(closed.recording.duration_us(), 0);
+        // Leaving the gap keeps only the time, and travel has nowhere to go.
+        let join = Join::Travel {
+            counts_per_sec: 600.0,
+        };
+        let left = cut(&r, &all, Gap::Leave, join).unwrap();
+        assert!(left
+            .recording
+            .events
+            .iter()
+            .all(|e| e.event.is_end_marker()));
+        assert_eq!(left.recording.duration_us(), r.duration_us());
+        // A selection merges ranges that meet; given apart, they'd tap what's held.
+        let mid = r.duration_us() / 2;
+        assert!(cut_many(&r, &[0..mid, mid..r.duration_us()], Gap::Close, Join::Meet).is_err());
+    }
+
+    #[test]
     fn cutting_with_travel_keeps_later_positions() {
         let r = walk();
         let join = Join::Travel {
             counts_per_sec: 600.0,
         };
         let edit = cut(&r, &(200_000..700_000), Gap::Close, join).unwrap();
-        let total = |r: &Recording| {
-            r.events
-                .iter()
-                .fold((0i64, 0i64), |(x, y), e| match e.event {
-                    InputEvent::MoveRel { dx, dy } => (x + i64::from(dx), y + i64::from(dy)),
-                    _ => (x, y),
-                })
-        };
-        assert_eq!(total(&edit.recording), total(&r));
+        assert_eq!(net(&edit.recording), net(&r));
         let lead = edit.map.map_start(700_000) - 200_000;
         assert!(lead > 0);
         assert_eq!(
@@ -1369,14 +1613,6 @@ mod tests {
         )
         .unwrap();
         assert!(slow.recording.events.len() > r.events.len() * 3);
-        let net = |r: &Recording| {
-            r.events
-                .iter()
-                .fold((0i64, 0i64), |(x, y), e| match e.event {
-                    InputEvent::MoveRel { dx, dy } => (x + i64::from(dx), y + i64::from(dy)),
-                    _ => (x, y),
-                })
-        };
         assert_eq!(net(&slow.recording), net(&r));
         for (i, e) in r.events.iter().enumerate() {
             let now = slow.recording.events[slow.map.event(i).unwrap()];
@@ -1398,7 +1634,7 @@ mod tests {
         let r = walk();
         let a = insert_time(&r, At::Before(500_000), 100_000).unwrap();
         let b = cut(&a.recording, &(0..200_000), Gap::Close, Join::Meet).unwrap();
-        let both = a.map.then(&b.map);
+        let both = a.map.then(b.map);
         assert_eq!(both.map_start(700_000), 600_000);
         let press = both.event(4).map(|i| b.recording.events[i].event);
         assert_eq!(press, Some(left(true)), "the held press carries on");
@@ -1517,18 +1753,12 @@ mod tests {
                 let resumes = r.events.iter().position(|e| e.t >= b);
                 if let (Some(k), false) = (resumes, to_end) {
                     if let Some(to) = edit.map.event(k) {
-                        let mut was = Vec::new();
-                        r.events[..k].iter().for_each(|e| track(&mut was, e.event));
-                        let mut now = Vec::new();
-                        out.events[..to]
-                            .iter()
-                            .for_each(|e| track(&mut now, e.event));
-                        was.sort_by_key(|e| format!("{e:?}"));
-                        now.sort_by_key(|e| format!("{e:?}"));
                         assert_eq!(
-                            now, was,
+                            held_after(&out.events[..to]),
+                            held_after(&r.events[..k]),
                             "{a}..{b} {gap:?} {join:?}: {:?} became {:?}",
-                            r.events, out.events
+                            r.events,
+                            out.events
                         );
                     }
                 }
@@ -1589,11 +1819,7 @@ mod tests {
             let wider = insert_time(&r, at, wait).unwrap();
             sorted(&wider.recording);
             balanced(&wider.recording);
-            let back = match at {
-                At::Before(t) => At::Before(t + wait),
-                At::After(t) => At::After(t + wait),
-            };
-            let again = ripple(&wider.recording, back, -(wait as i64)).unwrap();
+            let again = ripple(&wider.recording, later(at, wait), -(wait as i64)).unwrap();
             let strip = |r: &Recording| {
                 r.events
                     .iter()
@@ -1619,8 +1845,10 @@ mod tests {
             cuts.sort_unstable();
             cuts.dedup();
             let ranges: Vec<Range<u64>> = cuts
-                .chunks_exact(2)
-                .map(|c| c[0]..c[1])
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[a, b]| a..b)
                 .filter(|r| r.start < d)
                 .collect();
             if ranges.is_empty() {
@@ -1661,18 +1889,12 @@ mod tests {
                     let Some(to) = edit.map.event(k) else {
                         continue;
                     };
-                    let mut was = Vec::new();
-                    r.events[..k].iter().for_each(|e| track(&mut was, e.event));
-                    let mut now = Vec::new();
-                    out.events[..to]
-                        .iter()
-                        .for_each(|e| track(&mut now, e.event));
-                    was.sort_by_key(|e| format!("{e:?}"));
-                    now.sort_by_key(|e| format!("{e:?}"));
                     assert_eq!(
-                        now, was,
+                        held_after(&out.events[..to]),
+                        held_after(&r.events[..k]),
                         "{ranges:?} {gap:?}: {:?} became {:?}",
-                        r.events, out.events
+                        r.events,
+                        out.events
                     );
                     if !r.events[k].event.is_motion() {
                         assert_eq!(out.events[to].t, edit.map.map_start(r.events[k].t));
@@ -1718,8 +1940,10 @@ mod tests {
             cuts.sort_unstable();
             cuts.dedup();
             let changes: Vec<(Range<u64>, u64)> = cuts
-                .chunks_exact(2)
-                .map(|c| (c[0]..c[1], 1 + g.next(3 * (c[1] - c[0]))))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[a, b]| (a..b, 1 + g.next(3 * (b - a))))
                 .collect();
             if changes.is_empty() {
                 continue;
@@ -1748,6 +1972,130 @@ mod tests {
         }
     }
 
+    /// Unlike cutting, retiming ranges that meet adds and drops nothing, so it
+    /// can't tap what's held: it's the same as retiming one and then the other.
+    #[test]
+    fn retiming_ranges_that_meet_is_retiming_each_in_turn() {
+        let r = made(vec![
+            (100_000, ctrl(true)),
+            (200_000, key(true)),
+            (300_000, key(false)),
+            (300_000, rel(1, 0)),
+            (400_000, ctrl(false)),
+        ]);
+        let edit = retime_many(
+            &r,
+            &[(0..300_000, 150_000), (300_000..500_000, 400_000)],
+            Subdivide::None,
+        )
+        .unwrap();
+        assert_eq!(
+            events(&edit.recording),
+            vec![
+                (50_000, ctrl(true)),
+                (100_000, key(true)),
+                (150_000, key(false)),
+                (150_000, rel(1, 0)),
+                (350_000, ctrl(false)),
+                (550_000, InputEvent::END_MARKER),
+            ]
+        );
+        assert_eq!(edit.map.map_start(300_000), 150_000);
+
+        let mut g = Lcg(41);
+        let mut tried = 0;
+        for _ in 0..30_000 {
+            let r = random(&mut g);
+            let d = r.duration_us();
+            if d < 3 {
+                continue;
+            }
+            let a = g.next(d - 2);
+            let b = a + 1 + g.next(d - a - 1);
+            let c = b + 1 + g.next(d - b + 1);
+            let (l1, l2) = (1 + g.next(3 * (b - a)), 1 + g.next(3 * (c - b)));
+            let subdivide = [Subdivide::None, Subdivide::Fill][g.next(2) as usize];
+            let Ok(both) = retime_many(&r, &[(a..b, l1), (b..c, l2)], subdivide) else {
+                continue;
+            };
+            tried += 1;
+            let first = retime(&r, &(a..b), l1, subdivide).unwrap();
+            let moved = a + l1;
+            let then = retime(&first.recording, &(moved..moved + c - b), l2, subdivide).unwrap();
+            assert_eq!(
+                events(&both.recording),
+                events(&then.recording),
+                "{a} {b} {c} {l1} {l2} {:?}",
+                r.events
+            );
+            sorted(&both.recording);
+            balanced(&both.recording);
+            let presses = |r: &Recording| -> Vec<InputEvent> {
+                r.events
+                    .iter()
+                    .map(|e| e.event)
+                    .filter(|e| matches!(e, InputEvent::Key { .. } | InputEvent::Button { .. }))
+                    .collect()
+            };
+            assert_eq!(presses(&both.recording), presses(&r));
+        }
+        assert!(tried > 1_000, "{tried}");
+    }
+
+    /// CLAUDE.md: time ranges are half-open, except one ending at the script's
+    /// duration, which includes the events there.
+    #[test]
+    fn ranges_are_half_open_except_at_the_end() {
+        let wheel = |dy| InputEvent::Wheel { dx: 0, dy };
+        let r = made(vec![
+            (100_000, wheel(1)),
+            (200_000, wheel(2)),
+            (300_000, wheel(3)),
+        ]);
+        let kept = |r: &Recording| -> Vec<(u64, InputEvent)> {
+            events(r)
+                .into_iter()
+                .filter(|e| !e.1.is_end_marker())
+                .collect()
+        };
+
+        let middle = cut(&r, &(100_000..200_000), Gap::Close, Join::Meet).unwrap();
+        assert_eq!(
+            kept(&middle.recording),
+            [(100_000, wheel(2)), (200_000, wheel(3))]
+        );
+        let end = cut(&r, &(200_000..300_000), Gap::Close, Join::Meet).unwrap();
+        assert_eq!(kept(&end.recording), [(100_000, wheel(1))]);
+        assert_eq!(end.recording.duration_us(), 200_000);
+
+        let slower = retime(&r, &(0..100_000), 200_000, Subdivide::None).unwrap();
+        assert_eq!(kept(&slower.recording)[0], (200_000, wheel(1)), "moved on");
+        let faster = retime(&r, &(200_000..300_000), 50_000, Subdivide::None).unwrap();
+        assert_eq!(
+            kept(&faster.recording)[1..],
+            [(200_000, wheel(2)), (250_000, wheel(3))]
+        );
+
+        // A fast move at 88 ms, the end of a range that isn't the script's.
+        let mut moves: Vec<(u64, InputEvent)> = (1..=10).map(|i| (i * 8_000, rel(4, 0))).collect();
+        moves.push((88_000, rel(100, 0)));
+        let ends_there = made(moves.clone());
+        moves.push((200_000, wheel(1)));
+        let goes_on = made(moves);
+        assert!(fastest_motion(&goes_on, &(0..88_000)) < 600.0);
+        assert!(fastest_motion(&goes_on, &(0..88_001)) > 2_000.0);
+        assert!(fastest_motion(&ends_there, &(0..88_000)) > 2_000.0);
+    }
+
+    #[test]
+    fn no_edit_makes_a_script_longer_than_the_limit() {
+        let r = walk();
+        let room = MAX_LENGTH_US - r.duration_us();
+        assert!(insert_time(&r, At::Before(0), room).is_ok());
+        assert!(insert_time(&r, At::Before(0), room + 1).is_err());
+        assert!(retime(&r, &(0..1_000), room + 1_001, Subdivide::None).is_err());
+    }
+
     #[test]
     fn the_fastest_motion_is_over_any_40_ms() {
         // 10 counts every 8 ms is 1,250 counts a second.
@@ -1763,5 +2111,248 @@ mod tests {
         .unwrap();
         let now = fastest_motion(&slow.recording, &(0..slow.recording.duration_us()));
         assert!(now < 400.0, "{now}");
+    }
+
+    /// A relative script as Windows records one, with positions too, a key,
+    /// and steps that don't divide evenly at any scale.
+    fn to_pin() -> Recording {
+        let key = |down| InputEvent::Key {
+            key: crate::keys::Key::from_name("KeyE").unwrap(),
+            down,
+        };
+        let mut events = vec![
+            (0, key(true)),
+            (0, InputEvent::MoveAbs { x: 5, y: 5 }),
+            (40_000, left(true)),
+        ];
+        for i in 1..=300u64 {
+            let (dx, dy) = [(3, 1), (-1, 2), (2, -3)][(i % 3) as usize];
+            events.push((i * 8_000, InputEvent::MoveRel { dx, dy }));
+            events.push((i * 8_000, InputEvent::MoveAbs { x: 7, y: 7 }));
+        }
+        events.sort_by_key(|e| e.0);
+        events.push((2_500_000, left(false)));
+        events.push((2_600_000, key(false)));
+        made(events)
+    }
+
+    /// Where the overlay draws a path point: its start, plus the point's
+    /// counts at `scale` pixels each.
+    fn drawn(at: (f64, f64), scale: f64, p: &crate::amend::PathPoint) -> (i64, i64) {
+        (
+            (at.0 + p.x * scale).round() as i64,
+            (at.1 + p.y * scale).round() as i64,
+        )
+    }
+
+    #[test]
+    fn pinning_puts_every_position_where_it_was_drawn() {
+        let r = to_pin();
+        let shown = crate::amend::path(&r, false);
+        for (at, scale) in [
+            ((960.0, 540.0), 1.0),
+            ((-1000.4, 300.6), 1.25),
+            ((3.5, 7.5), 0.5),
+        ] {
+            let edit = pin(&r, at, scale, Pin::Absolute).unwrap();
+            let out = &edit.recording;
+            assert!(!out.header.homed);
+            assert_eq!(out.duration_us(), r.duration_us(), "times stay");
+            assert_eq!(
+                out.events[0],
+                TimedEvent {
+                    t: 0,
+                    event: InputEvent::MoveAbs {
+                        x: at.0.round() as i32,
+                        y: at.1.round() as i32
+                    }
+                },
+                "it starts where the start is shown"
+            );
+            assert!(
+                !out.events
+                    .iter()
+                    .any(|e| matches!(e.event, InputEvent::MoveRel { .. })),
+                "only positions move it"
+            );
+            let pinned = crate::amend::path(out, true);
+            assert_eq!(
+                pinned.len(),
+                shown.len(),
+                "one position for each point drawn"
+            );
+            for (p, q) in shown.iter().zip(&pinned) {
+                assert_eq!(p.t, q.t);
+                assert_eq!(
+                    drawn(at, scale, p),
+                    (q.x as i64, q.y as i64),
+                    "at {at:?}, {scale}"
+                );
+            }
+            for (i, e) in r.events.iter().enumerate() {
+                match e.event {
+                    InputEvent::MoveAbs { .. } => assert_eq!(edit.map.event(i), None),
+                    InputEvent::MoveRel { .. } => {}
+                    event => {
+                        let to = edit.map.event(i).unwrap();
+                        assert_eq!(out.events[to], TimedEvent { t: e.t, event }, "unchanged");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_positions_add_up_however_long_it_goes() {
+        let steps = (1..=10_000u64)
+            .map(|i| (i * 1_000, InputEvent::MoveRel { dx: 1, dy: -1 }))
+            .collect();
+        let r = made(steps);
+        let edit = pin(&r, (100.3, 5000.0), 0.3, Pin::Absolute).unwrap();
+        let last = edit
+            .recording
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e.event {
+                InputEvent::MoveAbs { x, y } => Some((x, y)),
+                _ => None,
+            });
+        assert_eq!(last, Some((3100, 2000)), "100.3 + 3000, and 5000 - 3000");
+    }
+
+    #[test]
+    fn a_homed_pin_starts_at_the_corner_and_travels_to_the_start() {
+        let r = to_pin();
+        let shown = crate::amend::path(&r, false);
+        let corner = (-1920, -200);
+        let (at, scale) = ((700.4, 300.0), 1.25);
+        let how = Pin::Homed {
+            corner,
+            counts_per_sec: 600.0,
+        };
+        let edit = pin(&r, at, scale, how).unwrap();
+        let out = &edit.recording;
+        assert!(out.header.homed);
+        assert!(
+            !out.events
+                .iter()
+                .any(|e| matches!(e.event, InputEvent::MoveAbs { .. })),
+            "this system can't place the pointer"
+        );
+        let lead = edit.map.lead();
+        assert!(lead > 0);
+        assert_eq!(out.duration_us(), r.duration_us() + lead);
+        // The travel: small steps, slow, and nothing pressed on the way.
+        let mut pointer = (i64::from(corner.0), i64::from(corner.1));
+        let mut travel = 0;
+        for e in out.events.iter().take_while(|e| e.t <= lead) {
+            let InputEvent::MoveRel { dx, dy } = e.event else {
+                assert_eq!(e.t, lead, "{e:?}");
+                continue;
+            };
+            assert!(dx.abs() <= SAFE_STEP as i32 && dy.abs() <= SAFE_STEP as i32);
+            pointer = (pointer.0 + i64::from(dx), pointer.1 + i64::from(dy));
+            travel += 1;
+        }
+        assert!(travel > 1);
+        assert_eq!(pointer, (700, 300), "it reaches the start");
+        // Then each point where it's drawn, and keys as they were, later by the travel.
+        let mut pointer = (i64::from(corner.0), i64::from(corner.1));
+        let mut next = shown.iter().skip(1);
+        for e in &out.events {
+            if let InputEvent::MoveRel { dx, dy } = e.event {
+                pointer = (pointer.0 + i64::from(dx), pointer.1 + i64::from(dy));
+                if e.t > lead || (e.t == lead && pointer != (700, 300)) {
+                    let p = next.next().unwrap();
+                    assert_eq!(e.t, p.t + lead);
+                    assert_eq!(pointer, drawn(at, scale, p));
+                }
+            }
+        }
+        assert!(next.next().is_none(), "every point");
+        for (i, e) in r.events.iter().enumerate() {
+            if let InputEvent::Key { .. } | InputEvent::Button { .. } = e.event {
+                let to = edit.map.event(i).unwrap();
+                assert_eq!(
+                    out.events[to],
+                    TimedEvent {
+                        t: e.t + lead,
+                        event: e.event
+                    }
+                );
+            }
+        }
+        assert_eq!(edit.map.map_start(0), lead);
+    }
+
+    #[test]
+    fn pinned_scripts_play_in_absolute_mode() {
+        use crate::player::resolve_mouse;
+        let r = to_pin();
+        let placed = pin(&r, (10.0, 10.0), 1.0, Pin::Absolute).unwrap().recording;
+        let (events, homes) = resolve_mouse(&placed, MouseMode::Absolute, true).unwrap();
+        assert!(!homes);
+        assert_eq!(events.len(), placed.events.len());
+        let how = Pin::Homed {
+            corner: (0, 0),
+            counts_per_sec: 600.0,
+        };
+        let homed = pin(&r, (10.0, 10.0), 1.0, how).unwrap().recording;
+        let (events, homes) = resolve_mouse(&homed, MouseMode::Absolute, false).unwrap();
+        assert!(homes);
+        assert_eq!(events.len(), homed.events.len());
+        let text = homed.to_jsonl().unwrap();
+        assert_eq!(
+            Recording::parse(&text).unwrap(),
+            homed,
+            "an ordinary recording"
+        );
+    }
+
+    #[test]
+    fn a_travel_too_slow_to_fit_is_refused() {
+        let how = Pin::Homed {
+            corner: (0, 0),
+            counts_per_sec: 1e-9,
+        };
+        assert!(pin(&walk(), (500.0, 10.0), 1.0, how).is_err());
+        let mut r = walk();
+        r.header.homed = true;
+        let crawl = Join::Travel {
+            counts_per_sec: 1e-9,
+        };
+        assert!(trim(&r, &(505_000..1_200_000), crawl).is_err());
+    }
+
+    #[test]
+    fn an_end_marker_that_still_ends_the_script_keeps_its_place_in_the_map() {
+        let r = made(vec![
+            (100_000, key(true)),
+            (200_000, key(false)),
+            (900_000, InputEvent::END_MARKER),
+        ]);
+        let edit = insert_time(&r, At::Before(150_000), 50_000).unwrap();
+        assert_eq!(edit.map.event(2), Some(2));
+        assert_eq!(
+            edit.recording.events[2],
+            TimedEvent {
+                t: 950_000,
+                event: InputEvent::END_MARKER
+            }
+        );
+    }
+
+    #[test]
+    fn pinning_refuses_what_it_cant_do() {
+        let how = Pin::Homed {
+            corner: (0, 0),
+            counts_per_sec: 600.0,
+        };
+        assert!(pin(&made(Vec::new()), (0.0, 0.0), 1.0, Pin::Absolute).is_err());
+        let err = pin(&walk(), (-5.0, 10.0), 1.0, how).unwrap_err();
+        assert!(format!("{err}").contains("off the screen"));
+        assert!(pin(&walk(), (5.0, 10.0), 0.0, Pin::Absolute).is_err());
+        assert!(pin(&walk(), (f64::NAN, 10.0), 1.0, Pin::Absolute).is_err());
     }
 }

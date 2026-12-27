@@ -30,12 +30,9 @@ pub struct MathResult {
     pub max_deviation: f64,
 }
 
-/// Durations are whole milliseconds, worked out from the running total so that
-/// rounding can't add up over a long script.
+/// Whole milliseconds, from the running total rather than each step's own.
 fn duration(from: u64, to: u64) -> String {
-    let ms = ((to + 500) / 1000)
-        .saturating_sub((from + 500) / 1000)
-        .max(1);
+    let ms = whole_ms(to).saturating_sub(whole_ms(from)).max(1);
     format!("{ms}ms")
 }
 
@@ -76,8 +73,7 @@ impl<'a> Group<'a> {
         let end = presses.iter().map(|p| up(p)).max().unwrap_or(down);
         let up_t = presses.iter().map(|p| p.up_t).max().unwrap_or(down_t);
         let all_down_at_once = presses.iter().all(|p| up(p) > last_down);
-        // A hold presses its keys before its buttons, and a click followed by
-        // Ctrl mustn't become a Ctrl+click.
+        // A hold presses its keys before its buttons.
         let keys_first = presses
             .windows(2)
             .all(|w| matches!(w[0].input, Input::Key(_)) || matches!(w[1].input, Input::Button(_)));
@@ -169,7 +165,6 @@ impl Timeline {
             of_event[i] = add(&mut anchors, e.t, point, Some(does));
         }
         let (end_t, end) = (recording.duration_us(), points.len().saturating_sub(1));
-        // What's still held is let go at the end, in reverse, so modifiers last.
         let mut let_go = HashMap::new();
         for (down, does) in held.into_iter().rev() {
             let_go.insert(down, add(&mut anchors, end_t, end, Some(does)));
@@ -434,8 +429,7 @@ fn group(all: &[Press]) -> Vec<Vec<&Press>> {
     out
 }
 
-/// Converts a recording. In absolute mode it begins by moving to the start.
-/// Every press, release and scroll stays exactly where it was.
+/// In absolute mode it begins by moving to the start.
 pub fn to_math(recording: &Recording, absolute: bool, style: Style) -> MathResult {
     let points = path(recording, absolute);
     let all = presses(recording);
@@ -853,6 +847,53 @@ mod tests {
             let (was, now) = (inputs(&r), inputs(&out));
             assert_eq!(now[..was.len()], was[..], "{now:?}");
         }
+    }
+
+    #[test]
+    fn a_click_then_ctrl_doesnt_become_a_ctrl_click() {
+        let r = rec(vec![
+            (100_000, click(true)),
+            (110_000, key("ControlLeft", true)),
+            (200_000, click(false)),
+            (210_000, key("ControlLeft", false)),
+        ]);
+        let out = compile(&to_math(&r, false, Style::Lines).steps, None).unwrap();
+        let inputs: Vec<InputEvent> = out
+            .events
+            .iter()
+            .map(|e| e.event)
+            .filter(|e| !e.is_end_marker())
+            .collect();
+        assert_eq!(inputs[..2], [click(true), key("ControlLeft", true)]);
+    }
+
+    #[test]
+    fn presses_nearly_together_stay_apart_when_the_pointer_moves_between() {
+        let right = |down| InputEvent::Button {
+            button: MouseButton::Right,
+            down,
+        };
+        let r = rec(vec![
+            (100_000, click(true)),
+            (110_000, InputEvent::MoveRel { dx: 50, dy: 0 }),
+            (120_000, right(true)),
+            (200_000, click(false)),
+            (200_000, right(false)),
+        ]);
+        let out = compile(&to_math(&r, false, Style::Lines).steps, None).unwrap();
+        let right_down = out
+            .events
+            .iter()
+            .position(|e| e.event == right(true))
+            .unwrap();
+        let moved: i32 = out.events[..right_down]
+            .iter()
+            .map(|e| match e.event {
+                InputEvent::MoveRel { dx, .. } => dx,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(moved, 50);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Owns the controller on its own thread. The panic stop and input-pause logic
-//! must keep working while the window is minimised, busy or not being redrawn.
+//! Owns the controller on its own thread, so the panic key and input pauses
+//! don't wait for the window to be redrawn.
 
 use eframe::egui;
 use follow_app::controller::{Activity, Controller, HubState};
@@ -25,17 +25,13 @@ pub enum Command {
     SetSchedules(bool),
     SetHotkeys(Hotkeys),
     SetRecordCountdown(Duration),
-    /// The next key pressed is wanted as a new hotkey.
     ListenForKey,
     StopListening,
-    /// The next combination pressed is wanted for the hub.
     ListenForCombo,
     StopListeningForCombo,
-    /// `hub.toml` has been saved.
     ReloadHub,
     /// Asks a background hub to stop, so this window takes it over.
     StopBackground,
-    /// Tries to start capture again, as after a cancelled approval.
     RetryCapture,
     Quit,
 }
@@ -43,9 +39,7 @@ pub enum Command {
 #[derive(Clone)]
 pub struct Shared {
     pub activity: Activity,
-    /// Why nothing can run, if so.
     pub capture_error: Option<String>,
-    /// Capture is starting, which on Linux can wait for approval.
     pub capture_waiting: bool,
     pub schedule_summary: Vec<String>,
     pub overlay_presses: u64,
@@ -89,8 +83,7 @@ impl Worker {
     ) -> Worker {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared::new(true)));
-        // Here rather than in the window's thread, as on Linux it can wait for
-        // a password, and the window mustn't freeze meanwhile.
+        // Off the window's thread, as on Linux capture can wait for a password.
         let join = {
             let shared = shared.clone();
             Some(std::thread::spawn(move || {
@@ -107,7 +100,6 @@ impl Worker {
                     if started.is_ok() {
                         break capture_rx;
                     }
-                    // Nothing can run without capture: wait to be asked again.
                     loop {
                         match rx.recv() {
                             Ok(Command::RetryCapture) => break,
@@ -133,7 +125,6 @@ impl Worker {
         Worker { tx, shared, join }
     }
 
-    /// One that runs nothing and captures no input, for tests.
     #[cfg(test)]
     pub fn idle() -> Worker {
         let shared = Shared::new(false);
@@ -180,10 +171,7 @@ fn run(
                     controller.start_run(&name, false);
                 }
                 Command::Record(name) => {
-                    // Never straight away from the button, or the click would be
-                    // part of what's recorded.
-                    let delay = controller.record_countdown().max(Duration::from_secs(1));
-                    controller.record_after(&name, delay);
+                    controller.record_after(&name, record_delay(controller.record_countdown()))
                 }
                 Command::SetHotkeys(hotkeys) => controller.set_hotkeys(hotkeys),
                 Command::SetRecordCountdown(delay) => controller.set_record_countdown(delay),
@@ -193,7 +181,6 @@ fn run(
                 Command::StopListeningForCombo => controller.stop_listening_for_combo(),
                 Command::ReloadHub => controller.reload_hub(),
                 Command::StopBackground => follow_backend::request_background_quit(),
-                // Capture is already going.
                 Command::RetryCapture => {}
                 Command::SetPaused(paused) => controller.set_paused(paused),
                 Command::Stop => controller.stop(StopSignal::Interrupted),
@@ -221,16 +208,10 @@ fn run(
         let activity = controller.activity();
         let mut state = shared.lock().unwrap();
         if state.activity != activity {
-            // A new event count alone waits for the repaint every 200 ms while busy,
-            // rather than a frame for every few events recorded.
-            let only_count = matches!(
-                (&state.activity, &activity),
-                (Activity::Recording { name: a, .. }, Activity::Recording { name: b, .. }) if a == b
-            );
-            state.activity = activity;
-            if !only_count {
+            if needs_repaint(&state.activity, &activity) {
                 ctx.request_repaint();
             }
+            state.activity = activity;
         }
         if let Some(key) = controller.take_heard_key() {
             state.heard_key = Some(key);
@@ -254,5 +235,41 @@ fn run(
             state.capture_error = Some("input capture stopped; restart follow-me".into());
             ctx.request_repaint();
         }
+    }
+}
+
+fn record_delay(countdown: Duration) -> Duration {
+    countdown.max(Duration::from_secs(1))
+}
+
+/// A new event count alone waits for the window's repaint every 200 ms while
+/// busy, rather than a frame for every few events recorded.
+fn needs_repaint(before: &Activity, now: &Activity) -> bool {
+    !matches!(
+        (before, now),
+        (Activity::Recording { name: a, .. }, Activity::Recording { name: b, .. }) if a == b
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_never_starts_on_the_click_that_asked_for_it() {
+        assert_eq!(record_delay(Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(record_delay(Duration::from_secs(3)), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_new_event_count_alone_doesnt_repaint() {
+        let recording = |name: &str, events| Activity::Recording {
+            name: name.into(),
+            events,
+        };
+        assert!(!needs_repaint(&recording("a", 1), &recording("a", 2)));
+        assert!(needs_repaint(&recording("a", 1), &recording("b", 1)));
+        assert!(needs_repaint(&Activity::Idle, &recording("a", 0)));
+        assert!(needs_repaint(&recording("a", 9), &Activity::Idle));
     }
 }

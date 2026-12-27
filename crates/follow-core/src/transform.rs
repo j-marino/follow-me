@@ -1,12 +1,14 @@
-//! Moving, resizing, rotating and flipping part of a script. It works from
-//! positions: map each selected point, round, then take differences, so equal
-//! inputs give equal outputs and closed shapes stay closed.
+//! Moving, resizing, rotating and flipping part of a script. It maps and rounds
+//! positions, then takes differences, so closed shapes stay closed.
 
-use crate::amend::{path, PathPoint};
-use crate::event::{InputEvent, TimedEvent};
+use crate::amend::{
+    append_stroke, exact_position_at, held_at, other_stream, path, presses, Input, PathPoint,
+};
+use crate::event::{InputEvent, MouseButton, TimedEvent};
+use crate::math::MOTION_INTERVAL_US;
 use crate::recording::Recording;
 use crate::selection::Selection;
-use crate::timeops::{insert_time, At, Edit};
+use crate::timeops::{identity_map, index_map, insert_time, insert_times, At, Edit, TimeMap};
 use crate::trace::SAFE_RELATIVE_SPEED;
 use anyhow::{bail, Result};
 
@@ -50,8 +52,7 @@ impl Affine {
         }
     }
 
-    /// Rotates about a pivot, clockwise on screen (y is down). Right angles are
-    /// exact.
+    /// Clockwise on screen, as y is down.
     pub fn rotate(degrees: f64, pivot: (f64, f64)) -> Affine {
         let quarter = degrees / 90.0;
         let (sin, cos) = if quarter.fract() == 0.0 {
@@ -75,7 +76,6 @@ impl Affine {
         }
     }
 
-    /// This, then `next`.
     pub fn then(&self, next: &Affine) -> Affine {
         Affine {
             a: next.a * self.a + next.b * self.c,
@@ -99,7 +99,7 @@ impl Affine {
     }
 }
 
-/// Rounds so that translation can't change which way a half goes.
+/// Rounds halves up, not away from zero, so moving can't change their way.
 fn snap(v: f64) -> f64 {
     (v + 0.5).floor()
 }
@@ -113,14 +113,13 @@ pub struct Transformed {
     pub edit: Edit,
     /// Time added so joins aren't too fast for the pointer.
     pub slowed_us: u64,
-    /// Points now outside i32, which were refused.
     pub moved_points: usize,
 }
 
 /// Moves what's selected by `affine`. With `follows`, everything after each
-/// pass moves as its end did; otherwise it stays, with a join at each end. In
-/// relative scripts a join that would be too fast is made of small steps, with
-/// time added before it where `slow_joins`, allowing for the preset's Speed.
+/// pass moves as its end did; otherwise it stays, with a join at each end. A
+/// relative join too fast for the pointer is made of small steps, slowed to
+/// suit the preset's `play_speed` where `slow_joins`.
 pub fn transform(
     recording: &Recording,
     absolute: bool,
@@ -131,7 +130,6 @@ pub fn transform(
     play_speed: f64,
 ) -> Result<Transformed> {
     let duration = recording.duration_us();
-    // The other kind of motion wouldn't match what's edited, so it goes first.
     let (base, kept) = one_stream(recording, absolute);
     let points = path(&base, absolute);
     if selection.is_empty() || points.is_empty() {
@@ -142,9 +140,11 @@ pub fn transform(
     let mut carry = (0.0, 0.0);
     let mut count = 0;
     for (i, p) in points.iter().enumerate() {
-        // The start of a relative path isn't an event, so it never moves.
+        // A relative path's start isn't an event, so it can't move, but what's
+        // selected still turns about it, with no join to it.
         let fixed = p.event.is_none();
-        if selection.contains(p.t, duration) && !fixed {
+        picked[i] = selection.contains(p.t, duration);
+        if picked[i] && !fixed {
             let (x, y) = affine.apply((p.x, p.y));
             let (x, y) = (snap(x), snap(y));
             if x.abs() > f64::from(i32::MAX) || y.abs() > f64::from(i32::MAX) {
@@ -152,12 +152,7 @@ pub fn transform(
             }
             carry = (x - p.x, y - p.y);
             moved[i] = (x, y);
-            picked[i] = true;
             count += 1;
-        } else if fixed && selection.contains(p.t, duration) {
-            // A selected start goes with the selection, though it can't move:
-            // what's selected turns or grows about it, with no join to it.
-            picked[i] = true;
         } else if follows && !fixed {
             moved[i] = (p.x + carry.0, p.y + carry.1);
         }
@@ -178,7 +173,6 @@ pub fn transform(
         } else {
             let (px, py) = moved[i - 1];
             let (dx, dy) = ((x - px) as i64, (y - py) as i64);
-            // A join: where the selection's edge meets what isn't moved with it.
             let edge = picked[i] != picked[i - 1];
             if edge && dx.abs().max(dy.abs()) > JOIN_STEP {
                 joins.push(event);
@@ -194,7 +188,7 @@ pub fn transform(
         (
             Edit {
                 recording: out,
-                map: crate::timeops::identity_map(n),
+                map: identity_map(n),
             },
             0,
         )
@@ -203,7 +197,7 @@ pub fn transform(
     };
     Ok(Transformed {
         edit: Edit {
-            map: kept.then(&edit.map),
+            map: kept.then(edit.map),
             recording: edit.recording,
         },
         slowed_us,
@@ -211,9 +205,8 @@ pub fn transform(
     })
 }
 
-/// Splits each big relative join into steps of at most 5 counts, spread over
-/// the time since the motion before it, with time added there first if `slow`
-/// and it would otherwise be too fast.
+/// Splits each big relative join into small steps, spread over the time since
+/// the event before it, with time added there first if `slow`.
 fn smooth_joins(
     moved: &Recording,
     joins: &[usize],
@@ -221,29 +214,48 @@ fn smooth_joins(
     play_speed: f64,
 ) -> Result<(Edit, u64)> {
     let limit = SAFE_RELATIVE_SPEED / play_speed.max(0.01);
-    let mut recording = moved.clone();
-    let mut map = crate::timeops::identity_map(recording.events.len());
-    let mut added = 0;
-    // A join's steps go between it and the event before it, of any kind: a
-    // press in between would otherwise be followed by earlier steps.
+    // Of any kind, or steps could go before a press: `joins_never_go_back_in_time`.
     let event_before = |r: &Recording, k: usize| k.checked_sub(1).map_or(0, |j| r.events[j].t);
-    // From the last, so earlier times stay put.
+    // Time added so far, as (old time, length): what was at or after an old
+    // time has moved on by its length.
+    let mut inserts: Vec<(u64, u64)> = Vec::new();
+    let now = |inserts: &[(u64, u64)], t: u64| {
+        t + inserts
+            .iter()
+            .filter(|&&(at, _)| at <= t)
+            .map(|&(_, len)| len)
+            .sum::<u64>()
+    };
+    let mut added = 0;
+    // From the last, so earlier times stay put. This works out what adding time
+    // at each join in turn would, and adds it all in one pass at the end.
     for &join in joins.iter().rev() {
-        let k = map.event(join).expect("a join is kept");
-        let e = recording.events[k];
+        let e = moved.events[join];
         let InputEvent::MoveRel { dx, dy } = e.event else {
             continue;
         };
         let distance = f64::from(dx).hypot(f64::from(dy));
         let needs = (distance / limit * 1e6).ceil() as u64;
-        let has = e.t - event_before(&recording, k);
+        // Adding time drops end markers, as `insert_time` does.
+        let before = if inserts.is_empty() {
+            join.checked_sub(1)
+        } else {
+            moved.events[..join]
+                .iter()
+                .rposition(|e| !e.event.is_end_marker())
+        };
+        let before_t = before.map_or(0, |j| now(&inserts, moved.events[j].t));
+        let has = now(&inserts, e.t) - before_t;
         if slow && needs > has {
-            let edit = insert_time(&recording, At::Before(e.t), needs - has)?;
-            map = map.then(&edit.map);
-            recording = edit.recording;
+            inserts.push((e.t, needs - has));
             added += needs - has;
         }
     }
+    let Edit {
+        recording,
+        map: opened,
+    } = insert_times(moved, &inserts)?;
+    let map = identity_map(moved.events.len()).then(opened);
     let big: std::collections::HashSet<usize> =
         joins.iter().filter_map(|&j| map.event(j)).collect();
     let mut events: Vec<TimedEvent> = Vec::with_capacity(recording.events.len() + 64);
@@ -285,22 +297,18 @@ fn smooth_joins(
     Ok((
         Edit {
             recording: out,
-            map: map.then(&crate::timeops::index_map(index)),
+            map: map.then(index_map(index)),
         },
         added,
     ))
 }
 
 /// The recording without the kind of motion that isn't being edited.
-fn one_stream(recording: &Recording, absolute: bool) -> (Recording, crate::timeops::TimeMap) {
+fn one_stream(recording: &Recording, absolute: bool) -> (Recording, TimeMap) {
     let mut index = Vec::with_capacity(recording.events.len());
     let mut events = Vec::with_capacity(recording.events.len());
     for e in &recording.events {
-        let other = matches!(
-            (e.event, absolute),
-            (InputEvent::MoveAbs { .. }, false) | (InputEvent::MoveRel { .. }, true)
-        );
-        if other {
+        if other_stream(&e.event, absolute) {
             index.push(None);
         } else {
             index.push(Some(events.len()));
@@ -312,11 +320,11 @@ fn one_stream(recording: &Recording, absolute: bool) -> (Recording, crate::timeo
             header: recording.header.clone(),
             events,
         },
-        crate::timeops::index_map(index),
+        index_map(index),
     )
 }
 
-/// Where the selected points are: their bounding box, as (min, max).
+/// The selected points' bounding box, as (min, max).
 pub fn bounds(
     points: &[PathPoint],
     selection: &Selection,
@@ -335,20 +343,17 @@ pub fn bounds(
     Some((lo, hi))
 }
 
-/// Draws a new line at `at`, as with a pen, moving what follows later. Mouse
-/// buttons held there are let go first and pressed again after; keys stay
-/// held. With `back`, the pointer returns to where it was, so what follows
-/// stays where it was on screen.
+/// Draws a new line at `at`, as with a pen, moving what follows later. With
+/// `back`, the pointer returns to where it was, so what follows stays in place.
 pub fn insert_stroke(
     recording: &Recording,
     absolute: bool,
     at: u64,
     stroke: &[(f64, f64)],
     speed: f64,
-    button: Option<crate::event::MouseButton>,
+    button: Option<MouseButton>,
     back: bool,
 ) -> Result<Edit> {
-    use crate::amend::{append_stroke, exact_position_at, held_at, presses, Input};
     let (base, kept) = one_stream(recording, absolute);
     let points = path(&base, absolute);
     if stroke.is_empty() {
@@ -366,23 +371,19 @@ pub fn insert_stroke(
         .into_iter()
         .filter(|i| matches!(i, Input::Button(_)))
         .collect();
-    // The line on its own, from where the pointer is at `at`.
-    let start = if absolute {
-        Recording {
-            header: base.header.clone(),
-            events: vec![TimedEvent {
+    let start = Recording {
+        header: base.header.clone(),
+        events: if absolute {
+            vec![TimedEvent {
                 t: 0,
                 event: InputEvent::MoveAbs {
                     x: here.0.round() as i32,
                     y: here.1.round() as i32,
                 },
-            }],
-        }
-    } else {
-        Recording {
-            header: base.header.clone(),
-            events: Vec::new(),
-        }
+            }]
+        } else {
+            Vec::new()
+        },
     };
     let shift = |p: &(f64, f64)| {
         if absolute {
@@ -397,29 +398,27 @@ pub fn insert_stroke(
         let home = if absolute { here } else { (0.0, 0.0) };
         piece = append_stroke(&piece, absolute, &[home], speed, None);
     }
-    let mut events: Vec<TimedEvent> = Vec::new();
-    for input in held.iter().rev() {
-        events.push(TimedEvent {
+    let mut events: Vec<TimedEvent> = held
+        .iter()
+        .rev()
+        .map(|input| TimedEvent {
             t: 0,
             event: input.event(false),
-        });
-    }
+        })
+        .collect();
     // The absolute start position is where the pointer already is.
-    let skip = usize::from(absolute);
     events.extend(
         piece
             .events
             .iter()
-            .skip(skip)
+            .skip(usize::from(absolute))
             .filter(|e| !e.event.is_end_marker()),
     );
-    let len = events.last().map_or(0, |e| e.t) + crate::math::MOTION_INTERVAL_US;
-    for input in &held {
-        events.push(TimedEvent {
-            t: len,
-            event: input.event(true),
-        });
-    }
+    let len = events.last().map_or(0, |e| e.t) + MOTION_INTERVAL_US;
+    events.extend(held.iter().map(|input| TimedEvent {
+        t: len,
+        event: input.event(true),
+    }));
     let opened = insert_time(&base, At::Before(at), len)?;
     let mut out = Vec::with_capacity(opened.recording.events.len() + events.len());
     let split = opened.recording.events.partition_point(|e| e.t < at);
@@ -433,9 +432,7 @@ pub fn insert_stroke(
     let index: Vec<Option<usize>> = (0..opened.recording.events.len())
         .map(|i| Some(if i < split { i } else { i + added }))
         .collect();
-    let map = kept
-        .then(&opened.map)
-        .then(&crate::timeops::index_map(index));
+    let map = kept.then(opened.map).then(index_map(index));
     Ok(Edit {
         recording: Recording {
             header: base.header.clone(),
@@ -450,6 +447,157 @@ mod tests {
     use super::*;
     use crate::math::{compile, Step};
     use crate::recording::Header;
+
+    /// [`smooth_joins`] as it was, adding time at each join with its own
+    /// `insert_time`.
+    fn smooth_joins_reference(
+        moved: &Recording,
+        joins: &[usize],
+        slow: bool,
+        play_speed: f64,
+    ) -> Result<(Edit, u64)> {
+        let limit = SAFE_RELATIVE_SPEED / play_speed.max(0.01);
+        let mut recording = moved.clone();
+        let mut map = identity_map(recording.events.len());
+        let mut added = 0;
+        let event_before = |r: &Recording, k: usize| k.checked_sub(1).map_or(0, |j| r.events[j].t);
+        for &join in joins.iter().rev() {
+            let k = map.event(join).expect("a join is kept");
+            let e = recording.events[k];
+            let InputEvent::MoveRel { dx, dy } = e.event else {
+                continue;
+            };
+            let distance = f64::from(dx).hypot(f64::from(dy));
+            let needs = (distance / limit * 1e6).ceil() as u64;
+            let has = e.t - event_before(&recording, k);
+            if slow && needs > has {
+                let edit = insert_time(&recording, At::Before(e.t), needs - has)?;
+                map = map.then(edit.map);
+                recording = edit.recording;
+                added += needs - has;
+            }
+        }
+        let big: std::collections::HashSet<usize> =
+            joins.iter().filter_map(|&j| map.event(j)).collect();
+        let mut events: Vec<TimedEvent> = Vec::new();
+        let mut index: Vec<Option<usize>> = vec![None; recording.events.len()];
+        for (k, e) in recording.events.iter().enumerate() {
+            match e.event {
+                InputEvent::MoveRel { dx, dy } if big.contains(&k) => {
+                    let steps = (dx.unsigned_abs().max(dy.unsigned_abs()) as u64)
+                        .div_ceil(JOIN_STEP as u64 - 1) as i64;
+                    let from = event_before(&recording, k).min(e.t);
+                    let span = e.t - from;
+                    let mut sent = (0i64, 0i64);
+                    for s in 1..=steps {
+                        let part = |v: i32| (f64::from(v) * s as f64 / steps as f64).round() as i64;
+                        let to = (part(dx), part(dy));
+                        if s == steps {
+                            index[k] = Some(events.len());
+                        }
+                        events.push(TimedEvent {
+                            t: from + span * s as u64 / steps as u64,
+                            event: InputEvent::MoveRel {
+                                dx: (to.0 - sent.0) as i32,
+                                dy: (to.1 - sent.1) as i32,
+                            },
+                        });
+                        sent = to;
+                    }
+                }
+                _ => {
+                    index[k] = Some(events.len());
+                    events.push(*e);
+                }
+            }
+        }
+        let out = Recording {
+            header: recording.header.clone(),
+            events,
+        };
+        Ok((
+            Edit {
+                recording: out,
+                map: map.then(index_map(index)),
+            },
+            added,
+        ))
+    }
+
+    #[test]
+    fn slowing_all_joins_at_once_matches_slowing_each_in_turn() {
+        let mut seed = 3u64;
+        let mut next = |below: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below.max(1)
+        };
+        let mut slowed_twice = 0;
+        for round in 0..2_000 {
+            let n = 1 + next(40) as usize;
+            let mut t = next(3) * 1_000;
+            let events: Vec<TimedEvent> = (0..n)
+                .map(|i| {
+                    t += [0, 1, 1_000, 1_000, 4_000, 30_000][next(6) as usize];
+                    let event = match next(8) {
+                        0 => InputEvent::END_MARKER,
+                        1 => InputEvent::Button {
+                            button: crate::event::MouseButton::Left,
+                            down: i % 2 == 0,
+                        },
+                        2 => InputEvent::MoveAbs { x: 1, y: 2 },
+                        _ => InputEvent::MoveRel {
+                            dx: next(2_000) as i32 - 1_000,
+                            dy: next(2_000) as i32 - 1_000,
+                        },
+                    };
+                    TimedEvent { t, event }
+                })
+                .collect();
+            let r = Recording {
+                header: Header::new(false),
+                events,
+            };
+            // Joins are always relative moves.
+            let joins: Vec<usize> = (0..n)
+                .filter(|&i| matches!(r.events[i].event, InputEvent::MoveRel { .. }))
+                .filter(|_| next(3) == 0)
+                .collect();
+            let slow = next(5) != 0;
+            let speed = [0.5, 1.0, 3.0][next(3) as usize];
+            let (new, new_added) = smooth_joins(&r, &joins, slow, speed).unwrap();
+            let (old, old_added) = smooth_joins_reference(&r, &joins, slow, speed).unwrap();
+            assert_eq!(new.recording, old.recording, "round {round}");
+            assert_eq!(new_added, old_added, "round {round}");
+            for i in 0..n + 2 {
+                assert_eq!(
+                    new.map.event(i),
+                    old.map.event(i),
+                    "round {round}, event {i}"
+                );
+            }
+            // Each time an event is at, and either side of it.
+            let times = r
+                .events
+                .iter()
+                .flat_map(|e| [e.t.saturating_sub(1), e.t, e.t + 1]);
+            for t in times.chain([0, r.duration_us() * 2 + 7]) {
+                assert_eq!(
+                    new.map.map_start(t),
+                    old.map.map_start(t),
+                    "round {round}, {t}"
+                );
+                assert_eq!(new.map.map_end(t), old.map.map_end(t), "round {round}, {t}");
+            }
+            assert_eq!(new.map.lead(), old.map.lead());
+            // The identity, the index map and at least two times added.
+            if old.map.stages_len() > 3 {
+                slowed_twice += 1;
+            }
+        }
+        assert!(slowed_twice > 200, "{slowed_twice}");
+    }
 
     fn square() -> Recording {
         let side = |dx, dy| Step::Line {
@@ -485,7 +633,7 @@ mod tests {
         let mut events = vec![ev(
             8000,
             InputEvent::Button {
-                button: crate::event::MouseButton::Left,
+                button: MouseButton::Left,
                 down: true,
             },
         )];
@@ -495,7 +643,7 @@ mod tests {
         events.push(ev(
             500_000,
             InputEvent::Button {
-                button: crate::event::MouseButton::Left,
+                button: MouseButton::Left,
                 down: false,
             },
         ));
@@ -672,10 +820,9 @@ mod tests {
             })
             .collect();
         assert!(steps.iter().filter(|s| **s > 5).count() <= steps.len() / 2);
-        assert!(
-            crate::timeops::fastest_motion(rec, &(0..rec.duration_us())) <= 700.0
-                || out.slowed_us > 0
-        );
+        // Slowed to about the speed pointer acceleration leaves alone.
+        let fastest = crate::timeops::fastest_motion(rec, &(0..rec.duration_us()));
+        assert!(fastest <= SAFE_RELATIVE_SPEED * 1.2, "{fastest}");
     }
 
     #[test]
@@ -712,11 +859,11 @@ mod tests {
             d / 2,
             &line,
             500.0,
-            Some(crate::event::MouseButton::Left),
+            Some(MouseButton::Left),
             true,
         )
         .unwrap();
-        let rec = &e.edit_check();
+        let rec = in_order(&e);
         let after = positions(rec, false);
         // Everything from before is still there, in order, as later points moved on.
         assert_eq!(*after.last().unwrap(), *before.last().unwrap());
@@ -737,38 +884,38 @@ mod tests {
         }
     }
 
-    trait Check {
-        fn edit_check(&self) -> Recording;
-    }
-    impl Check for Edit {
-        fn edit_check(&self) -> Recording {
-            let r = &self.recording;
-            assert!(r.events.windows(2).all(|w| w[0].t <= w[1].t), "in order");
-            r.clone()
-        }
+    fn in_order(edit: &Edit) -> &Recording {
+        let r = &edit.recording;
+        assert!(r.events.windows(2).all(|w| w[0].t <= w[1].t), "in order");
+        r
     }
 
     #[test]
-    fn a_button_held_at_the_playhead_is_let_go_and_pressed_again() {
-        use crate::event::MouseButton;
+    fn a_button_held_at_the_playhead_is_let_go_and_pressed_again_and_a_key_stays_held() {
         let mut r = square();
         let d = r.duration_us();
-        r.events.insert(
-            0,
-            TimedEvent {
-                t: 0,
-                event: InputEvent::Button {
-                    button: MouseButton::Left,
-                    down: true,
-                },
-            },
+        let key = |down| InputEvent::Key {
+            key: crate::keys::Key::from_name("ShiftLeft").unwrap(),
+            down,
+        };
+        let button = |down| InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+        };
+        r.events.splice(
+            0..0,
+            [0, 0]
+                .iter()
+                .zip([key(true), button(true)])
+                .map(|(&t, event)| TimedEvent { t, event }),
         );
         r.events.push(TimedEvent {
             t: d,
-            event: InputEvent::Button {
-                button: MouseButton::Left,
-                down: false,
-            },
+            event: button(false),
+        });
+        r.events.push(TimedEvent {
+            t: d,
+            event: key(false),
         });
         let e = insert_stroke(
             &r,
@@ -780,7 +927,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let rec = e.edit_check();
+        let rec = in_order(&e);
         let lefts: Vec<bool> = rec
             .events
             .iter()
@@ -790,5 +937,77 @@ mod tests {
             })
             .collect();
         assert_eq!(lefts, [true, false, true, false]);
+        let keys = rec
+            .events
+            .iter()
+            .filter(|e| matches!(e.event, InputEvent::Key { .. }))
+            .count();
+        assert_eq!(keys, 2);
+    }
+
+    #[test]
+    fn right_angles_turn_exactly_and_clockwise_on_screen() {
+        let quarter = Affine::rotate(90.0, (0.0, 0.0));
+        assert_eq!(quarter.apply((1.0, 0.0)), (0.0, 1.0), "right to down");
+        for turns in [-3, -1, 2, 5] {
+            let t = Affine::rotate(90.0 * f64::from(turns), (7.0, 3.0));
+            for v in [t.a, t.b, t.c, t.d] {
+                assert_eq!(v.fract(), 0.0, "{turns}: {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn moving_never_changes_which_way_a_half_rounds() {
+        for v in [-2.5, -0.5, 0.5, 1.5] {
+            for by in [-3.0, -1.0, 1.0, 4.0] {
+                assert_eq!(snap(v + by), snap(v) + by, "{v} {by}");
+            }
+        }
+    }
+
+    #[test]
+    fn transforming_one_mouse_stream_drops_the_other() {
+        let r = Recording {
+            header: Header::new(false),
+            events: (1..=20)
+                .flat_map(|i| {
+                    [
+                        TimedEvent {
+                            t: i * 8_000,
+                            event: InputEvent::MoveRel { dx: 2, dy: 0 },
+                        },
+                        TimedEvent {
+                            t: i * 8_000,
+                            event: InputEvent::MoveAbs {
+                                x: 100 + 2 * i as i32,
+                                y: 5,
+                            },
+                        },
+                    ]
+                })
+                .collect(),
+        };
+        for absolute in [false, true] {
+            let out = transform(
+                &r,
+                absolute,
+                &all(&r),
+                &Affine::translate(0.0, 10.0),
+                true,
+                false,
+                1.0,
+            )
+            .unwrap();
+            let out = &out.edit.recording;
+            assert!(out.events.iter().all(|e| !other_stream(&e.event, absolute)));
+        }
+    }
+
+    #[test]
+    fn moving_the_pointer_out_of_range_is_refused() {
+        let r = square();
+        let far = Affine::translate(f64::from(i32::MAX), 0.0);
+        assert!(transform(&r, false, &all(&r), &far, true, false, 1.0).is_err());
     }
 }

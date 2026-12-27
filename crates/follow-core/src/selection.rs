@@ -1,6 +1,5 @@
 //! What's selected of a script: stretches of time, shared by the canvas and the
-//! bar. Ranges are half-open, except that one ending at the script's duration
-//! includes the events there.
+//! bar.
 
 use crate::amend::PathPoint;
 use crate::event::InputEvent;
@@ -17,8 +16,6 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Sorted and merged, with ends past `duration` brought back to it and
-    /// empty ranges dropped.
     pub fn new(ranges: impl IntoIterator<Item = Range<u64>>, duration: u64) -> Selection {
         let mut all: Vec<Range<u64>> = ranges
             .into_iter()
@@ -48,7 +45,6 @@ impl Selection {
         self.ranges.is_empty()
     }
 
-    /// How many separate stretches there are.
     pub fn passes(&self) -> usize {
         self.ranges.len()
     }
@@ -65,7 +61,6 @@ impl Selection {
         Selection::new(self.ranges.iter().chain(&other.ranges).cloned(), duration)
     }
 
-    /// What's in this and not in `other`.
     pub fn minus(&self, other: &Selection, duration: u64) -> Selection {
         let mut out = Vec::new();
         for r in &self.ranges {
@@ -87,7 +82,6 @@ impl Selection {
         Selection::new(out, duration)
     }
 
-    /// Where it is after an edit. What was cut out goes with it.
     pub fn map(&self, map: &TimeMap, duration: u64) -> Selection {
         Selection::new(
             self.ranges
@@ -97,16 +91,13 @@ impl Selection {
         )
     }
 
-    /// The same, kept within a new duration.
     pub fn within(&self, duration: u64) -> Selection {
         Selection::new(self.ranges.iter().cloned(), duration)
     }
 }
 
-/// The path points a box takes: those `inside` it, with each owning the time
-/// until the next point, so clicks and keys made while resting there come too.
-/// A point that's only `near` (just outside) doesn't split a pass between two
-/// inside. A jump with no point inside isn't taken.
+/// The time of the path points `inside` a box, each owning the time until the
+/// next point. Points only `near` it don't split a pass.
 pub fn boxed(
     points: &[PathPoint],
     inside: impl Fn(&PathPoint) -> bool,
@@ -128,7 +119,6 @@ pub fn boxed(
                 None => (i, i),
             });
         } else if pass.is_none() || !near(p) {
-            // Near points only carry a pass on; they're taken if it comes back.
             close(&mut pass);
         }
     }
@@ -136,8 +126,7 @@ pub fn boxed(
     Selection::new(ranges, duration)
 }
 
-/// Each stroke's time: movement between presses, releases and rests of over
-/// 200 ms. Each is as long as its points own, as a box would take it.
+/// Each stroke's time: movement between presses, releases and rests.
 pub fn strokes(recording: &Recording, points: &[PathPoint]) -> Vec<Range<u64>> {
     let duration = recording.duration_us();
     let breaks: Vec<u64> = recording
@@ -213,11 +202,8 @@ mod tests {
 
     #[test]
     fn ranges_are_sorted_merged_and_kept_within_the_duration() {
-        let s = Selection::new([50..80, 0..10, 5..20, 70..500, 600..700], 100);
+        let s = Selection::new([50..80, 0..10, 5..20, 70..500, 600..700, 30..30], 100);
         assert_eq!(s.ranges(), &[0..20, 50..100]);
-        assert!(s.contains(100, 100), "an end range includes the end");
-        assert!(!s.contains(20, 100));
-        assert!(s.contains(19, 100));
         let less = s.minus(&Selection::new([10..60], 100), 100);
         assert_eq!(less.ranges(), &[0..10, 60..100]);
         assert_eq!(less.union(&s, 100), s);
@@ -240,6 +226,39 @@ mod tests {
         // Around the far turns, out and back join up into one pass each.
         let s = boxed(&points, |p| p.x >= 150.0, |p| p.x >= 144.0, duration);
         assert_eq!(s.passes(), 3);
+    }
+
+    #[test]
+    fn ranges_are_half_open_unless_they_end_at_the_duration() {
+        let s = Selection::new([0..20, 50..100], 100);
+        assert!(s.contains(19, 100));
+        assert!(!s.contains(20, 100));
+        assert!(s.contains(100, 100));
+        assert!(!Selection::new([0..20], 100).contains(100, 100));
+    }
+
+    #[test]
+    fn a_jump_across_a_box_with_no_point_inside_isnt_taken() {
+        let r = made(vec![
+            (10_000, InputEvent::MoveRel { dx: 50, dy: 0 }),
+            (20_000, InputEvent::MoveRel { dx: 100, dy: 0 }),
+        ]);
+        let points = path(&r, false);
+        let inside = |p: &PathPoint| (90.0..=110.0).contains(&p.x);
+        assert!(boxed(&points, inside, inside, r.duration_us()).is_empty());
+    }
+
+    #[test]
+    fn a_rest_of_over_stroke_rest_us_ends_a_stroke() {
+        let step = InputEvent::MoveRel { dx: 5, dy: 0 };
+        let r = made(vec![
+            (10_000, step),
+            (10_000 + STROKE_REST_US, step),
+            (20_000 + 2 * STROKE_REST_US, step),
+            (30_000 + 2 * STROKE_REST_US, step),
+        ]);
+        let s = strokes(&r, &path(&r, false));
+        assert_eq!(s, [0..420_000, 420_000..430_000]);
     }
 
     #[test]

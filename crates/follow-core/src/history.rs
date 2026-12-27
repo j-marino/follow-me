@@ -1,12 +1,11 @@
-//! Undo history that keeps only what an edit changed. A whole recording per
-//! step was 12 MB at 500,000 events, so 100 steps could take over a gigabyte.
+//! Undo steps that keep only what an edit changed, as a whole recording per
+//! step could take a gigabyte (`a_hundred_small_edits_of_a_long_script_stay_small`).
 
 use crate::event::TimedEvent;
 use crate::recording::{Header, Recording};
 
-/// How to get back to one recording from another: the events in between that
-/// differ, with the tail after them the same apart from a shift in time, as an
-/// edit that closes or opens up time leaves it.
+/// How to get back to one recording from another: the events that differ, and
+/// a tail that's the same apart from a shift in time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slice {
     header: Header,
@@ -17,8 +16,7 @@ pub struct Slice {
     tail: usize,
     /// Added to the other recording's tail times.
     shift: i64,
-    /// Events after the tail: this one's, and how many of the other's, as an
-    /// edit can add or drop an end marker there.
+    /// Events after the tail, where an edit can add or drop an end marker.
     end: Vec<TimedEvent>,
     replaces_end: usize,
 }
@@ -28,7 +26,7 @@ impl Slice {
     pub fn back_to(old: &Recording, now: &Recording) -> Slice {
         let (a, b) = (&old.events, &now.events);
         let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        // The longest tail, trying a few events set aside at either end.
+        // The longest tail, setting up to two events aside at either end.
         let mut best = (0, 0, 0, 0i64);
         for ea in 0..=2.min(a.len() - start) {
             for eb in 0..=2.min(b.len() - start) {
@@ -81,7 +79,6 @@ impl Slice {
         }
     }
 
-    /// About how much memory it takes.
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<Slice>()
             + (self.middle.len() + self.end.len()) * std::mem::size_of::<TimedEvent>()
@@ -208,7 +205,6 @@ mod tests {
             now.events[k * 4_999].event = InputEvent::MoveRel { dx: 4, dy: 4 };
             total += Slice::back_to(&old, &now).bytes();
         }
-        assert!(total < 50 << 20, "{total}");
         assert!(total < 1 << 20, "{total}");
     }
 }

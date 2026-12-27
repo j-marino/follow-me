@@ -170,6 +170,57 @@ impl Key {
     }
 }
 
+/// Keys held, in fixed space, as the Windows hooks keep it and they mustn't
+/// allocate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeySet([u64; 4]);
+
+const _: () = {
+    let mut i = 0;
+    while i < KEYS.len() {
+        assert!(KEYS[i].hid < 256, "KeySet holds codes under 256");
+        i += 1;
+    }
+};
+
+impl KeySet {
+    pub const fn new() -> Self {
+        KeySet([0; 4])
+    }
+
+    fn slot(key: Key) -> Option<(usize, u64)> {
+        let i = usize::from(key.0);
+        (i < 256).then(|| (i / 64, 1 << (i % 64)))
+    }
+
+    /// Whether it wasn't there before: always, for a key outside the table.
+    pub fn insert(&mut self, key: Key) -> bool {
+        let Some((word, bit)) = Self::slot(key) else {
+            return true;
+        };
+        let new = self.0[word] & bit == 0;
+        self.0[word] |= bit;
+        new
+    }
+
+    pub fn remove(&mut self, key: Key) -> bool {
+        let Some((word, bit)) = Self::slot(key) else {
+            return true;
+        };
+        let had = self.0[word] & bit != 0;
+        self.0[word] &= !bit;
+        had
+    }
+
+    pub fn contains(&self, key: Key) -> bool {
+        Self::slot(key).is_some_and(|(word, bit)| self.0[word] & bit != 0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Key> + '_ {
+        (0..256u16).map(Key).filter(|&k| self.contains(k))
+    }
+}
+
 impl std::fmt::Display for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.info() {
@@ -208,6 +259,23 @@ impl<'de> Deserialize<'de> for Key {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn every_key_fits_a_key_set() {
+        assert!(KEYS.iter().all(|k| k.hid < 256));
+        let mut set = KeySet::new();
+        for k in KEYS {
+            assert!(set.insert(Key(k.hid)), "{}", k.name);
+            assert!(!set.insert(Key(k.hid)), "{} again", k.name);
+        }
+        assert_eq!(set.iter().count(), KEYS.len());
+        for k in KEYS {
+            assert!(set.remove(Key(k.hid)));
+            assert!(!set.remove(Key(k.hid)));
+        }
+        assert_eq!(set, KeySet::new());
+        assert!(set.insert(Key(300)) && set.insert(Key(300)) && set.remove(Key(300)));
+    }
 
     #[test]
     fn table_has_no_duplicate_ids() {

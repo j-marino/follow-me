@@ -146,9 +146,52 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut f64) {
     ui.add(egui::DragValue::new(value).speed(1.0).max_decimals(2));
 }
 
+pub(crate) enum RowChange {
+    Remove(usize),
+    Swap(usize, usize),
+}
+
+impl RowChange {
+    pub(crate) fn apply<T>(self, list: &mut Vec<T>) {
+        match self {
+            RowChange::Remove(i) => {
+                list.remove(i);
+            }
+            RowChange::Swap(a, b) => list.swap(a, b),
+        }
+    }
+}
+
+/// Remove, Down and Up, at the right of row `i` of `count`.
+pub(crate) fn row_buttons(
+    ui: &mut egui::Ui,
+    i: usize,
+    count: usize,
+    remove_tip: &str,
+) -> Option<RowChange> {
+    let mut change = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.small_button("×").on_hover_text(remove_tip).clicked() {
+            change = Some(RowChange::Remove(i));
+        }
+        if ui
+            .add_enabled(i + 1 < count, egui::Button::new("Down").small())
+            .clicked()
+        {
+            change = Some(RowChange::Swap(i, i + 1));
+        }
+        if ui
+            .add_enabled(i > 0, egui::Button::new("Up").small())
+            .clicked()
+        {
+            change = Some(RowChange::Swap(i - 1, i));
+        }
+    });
+    change
+}
+
 pub fn steps_ui(ui: &mut egui::Ui, steps: &mut Vec<Step>, id: egui::Id) {
-    let mut remove = None;
-    let mut swap = None;
+    let mut change = None;
     let count = steps.len();
     for (i, step) in steps.iter_mut().enumerate() {
         let id = id.with(i);
@@ -165,23 +208,9 @@ pub fn steps_ui(ui: &mut egui::Ui, steps: &mut Vec<Step>, id: egui::Id) {
                             }
                         }
                     });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Delete step").clicked() {
-                        remove = Some(i);
-                    }
-                    if ui
-                        .add_enabled(i + 1 < count, egui::Button::new("Down").small())
-                        .clicked()
-                    {
-                        swap = Some((i, i + 1));
-                    }
-                    if ui
-                        .add_enabled(i > 0, egui::Button::new("Up").small())
-                        .clicked()
-                    {
-                        swap = Some((i - 1, i));
-                    }
-                });
+                if let Some(c) = row_buttons(ui, i, count, "Delete step") {
+                    change = Some(c);
+                }
             });
             // On its own line, so long steps wrap instead of overflowing.
             ui.horizontal_wrapped(|ui| fields(ui, step));
@@ -196,11 +225,8 @@ pub fn steps_ui(ui: &mut egui::Ui, steps: &mut Vec<Step>, id: egui::Id) {
             }
         });
     }
-    if let Some(i) = remove {
-        steps.remove(i);
-    }
-    if let Some((a, b)) = swap {
-        steps.swap(a, b);
+    if let Some(change) = change {
+        change.apply(steps);
     }
     ui.menu_button("Add step", |ui| {
         for k in KINDS {
@@ -284,6 +310,8 @@ fn fields(ui: &mut egui::Ui, step: &mut Step) {
 }
 
 #[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use follow_core::math::{compile, compile_with};
@@ -300,7 +328,7 @@ mod tests {
             let result = if k == "Move to" {
                 compile_with(&[step], None, true)
             } else {
-                compile(&[step], Some(6.667))
+                compile(&[step], Some(crate::templates_view::SUGGESTED_UNITS))
             };
             assert!(result.is_ok(), "{k}");
         }

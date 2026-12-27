@@ -46,7 +46,7 @@ Select part of a recording and convert it to math steps, edit those steps, and g
 - A homed script's whole move as a travel from the corner; a red flag for parts off the monitor; **Slow down to fit** after a resize.
 - New lines **In place of the selection**; the Windows overlay passing Alt to the Eraser.
 - Dropping a template TOML or folder on the window to import it (today every drop opens From image).
-- Proposed, not asked for: smooth or straighten a selection, duplicate it, change the button that draws it, **Pin to screen** (turn a relative script into an absolute one where the overlay shows it), move or duplicate a clip on the bar, and loop the preview over a selection (sending no input).
+- Proposed, not asked for: smooth or straighten a selection, duplicate it, change the button that draws it, move or duplicate a clip on the bar, and loop the preview over a selection (sending no input).
 - **Open:** what Fit shows (script and monitor, today, or script only).
 
 ## Mixed mouse modes (L)

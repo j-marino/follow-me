@@ -152,7 +152,7 @@ impl TemplateStore {
         Ok(found)
     }
 
-    /// Puts an entry back where it was, or at `to`. It never replaces anything.
+    /// Puts an entry back where it was, or at `to`.
     pub fn restore(&self, entry: &str, to: Option<&Id>) -> Result<Id> {
         let unknown = || {
             format!(
@@ -205,7 +205,6 @@ impl TemplateStore {
                 }
             }
         }
-        // This deletes links, rather than what they point to.
         fs::remove_dir_all(&dir).with_context(|| format!("can't empty {}", dir.display()))?;
         Ok(count)
     }

@@ -20,7 +20,6 @@ pub struct Analysis {
     pub net: (i64, i64),
 }
 
-/// Drift in words, such as "240 right, 24 down".
 pub fn describe_net(net: (i64, i64)) -> String {
     let horizontal = if net.0 < 0 { "left" } else { "right" };
     let vertical = if net.1 < 0 { "up" } else { "down" };
@@ -31,7 +30,6 @@ pub fn describe_net(net: (i64, i64)) -> String {
     }
 }
 
-/// Keeps roughly `limit` items, always including the last.
 fn thin<T: Copy>(items: Vec<T>, limit: usize) -> Vec<T> {
     if items.len() <= limit {
         return items;
@@ -61,7 +59,6 @@ pub fn analyse(recording: &Recording) -> Analysis {
         }
     }
 
-    // A recording with only absolute positions still has a path to show.
     let path = if rel_path.len() > 1 || abs_path.is_empty() {
         rel_path
     } else {

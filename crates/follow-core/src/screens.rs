@@ -1,7 +1,4 @@
 //! The monitor drawn in the editor and overlay: which one, how big, and where.
-//!
-//! Its settings have their own file, `view.toml`, as older versions refuse a
-//! `config.toml` with keys they don't know.
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -32,7 +29,6 @@ impl Area {
         )
     }
 
-    /// The smallest area around all of them.
     pub fn around(areas: &[Area]) -> Option<Area> {
         let x = areas.iter().map(|a| a.x).min()?;
         let y = areas.iter().map(|a| a.y).min()?;
@@ -94,7 +90,7 @@ pub enum Source {
     Custom,
 }
 
-/// What the user chose. Unknown keys are allowed, so newer files still load.
+/// What the user chose, from `view.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorView {
@@ -168,7 +164,6 @@ impl MonitorView {
         } else {
             detected
         };
-        // A monitor that's been unplugged gives way to the primary.
         let chosen = if self.index < real.len() {
             self.index
         } else {
@@ -243,8 +238,7 @@ pub struct Screens {
 }
 
 impl Screens {
-    /// The main monitor first. A relative script has no position, so only gets
-    /// the main one.
+    /// The main monitor first.
     pub fn borders(&self, placed: Placed) -> Vec<Border> {
         let Some(&main) = self.areas.get(self.main) else {
             return Vec::new();
@@ -385,6 +379,13 @@ mod tests {
         let none = view.screens(&[], None);
         assert_eq!(none.note, Some("assumed"));
         assert_eq!(none.areas, [Area::new(0, 0, 1920, 1080)]);
+    }
+
+    #[test]
+    fn view_settings_accept_unknown_keys() {
+        let text = "added_later = 1\n[monitor]\nwidth = 2560\nalso_new = \"x\"\n";
+        let read: ViewSettings = toml::from_str(text).unwrap();
+        assert_eq!(read.monitor.width, 2560);
     }
 
     #[test]

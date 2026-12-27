@@ -22,8 +22,8 @@ use x11rb::protocol::randr;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-/// Capture skips this device, so playback is never mistaken for the user.
-const VIRTUAL_DEVICE_NAME: &str = "follow-me virtual input";
+/// Capture skips the device playback writes to, so it's never mistaken for the user.
+const VIRTUAL_DEVICE_NAME: &str = follow_input::DEVICE_NAME;
 const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// Compositors need a moment to adopt a new device; earlier events are lost.
 const DEVICE_SETTLE: Duration = Duration::from_millis(800);
@@ -40,8 +40,34 @@ const BUTTONS: [(KeyCode, MouseButton); 5] = [
 
 pub fn init() {}
 
-/// Keyboards and relative pointers. Excludes our own device and things like
-/// power buttons, which have keys but none we track.
+/// A key or button by its Linux code.
+pub(crate) fn key_event(code: u16, down: bool) -> Option<InputEvent> {
+    match BUTTONS.iter().find(|(c, _)| c.code() == code) {
+        Some(&(_, button)) => Some(InputEvent::Button { button, down }),
+        None => Key::from_evdev(code).map(|key| InputEvent::Key { key, down }),
+    }
+}
+
+pub(crate) fn button_code(button: MouseButton) -> u16 {
+    let (code, _) = BUTTONS
+        .iter()
+        .find(|(_, b)| *b == button)
+        .expect("all buttons are mapped");
+    code.code()
+}
+
+/// To the top-left corner, far enough to cross any desktop, in steps, since
+/// compositors may clamp or drop very large single jumps.
+pub(crate) fn home_relative(injector: &mut dyn Injector) -> Result<()> {
+    for _ in 0..60 {
+        injector.inject(&InputEvent::MoveRel { dx: -400, dy: -400 })?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(50));
+    Ok(())
+}
+
+/// Keyboards and relative pointers, not power buttons or our own device.
 fn is_input_device(device: &Device) -> bool {
     if device.name() == Some(VIRTUAL_DEVICE_NAME) {
         return false;
@@ -55,8 +81,7 @@ fn is_input_device(device: &Device) -> bool {
     keyboard || mouse
 }
 
-/// Reads one device until it disappears, combining the parts of each hardware
-/// report so one motion isn't split into separate X and Y events.
+/// Each report's X and Y go as one motion.
 fn read_device(mut device: Device, tx: Sender<CapturedEvent>) {
     let send = |event| tx.send(CapturedEvent::new(mono_us(), event)).is_ok();
     let (mut dx, mut dy, mut wheel_x, mut wheel_y) = (0, 0, 0, 0);
@@ -67,15 +92,7 @@ fn read_device(mut device: Device, tx: Sender<CapturedEvent>) {
         for event in events {
             let out = match event.destructure() {
                 EventSummary::Key(_, code, value) if value != 2 => {
-                    let down = value == 1;
-                    if let Some((_, button)) = BUTTONS.iter().find(|(c, _)| *c == code) {
-                        Some(InputEvent::Button {
-                            button: *button,
-                            down,
-                        })
-                    } else {
-                        Key::from_evdev(code.code()).map(|key| InputEvent::Key { key, down })
-                    }
+                    key_event(code.code(), value == 1)
                 }
                 EventSummary::RelativeAxis(_, RelativeAxisCode::REL_X, v) => {
                     dx += v;
@@ -119,19 +136,41 @@ fn read_device(mut device: Device, tx: Sender<CapturedEvent>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Helper,
+    Direct,
+}
+
+/// Not direct just because a user can read a device or two, such as a gamepad:
+/// that would silently miss the keyboard and mouse, and skip the helper's rules.
+fn route(helper_installed: bool, root: bool) -> Route {
+    if helper_installed && !root {
+        Route::Helper
+    } else {
+        Route::Direct
+    }
+}
+
+fn is_root() -> bool {
+    // /proc/self belongs to the effective user.
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+fn current_route() -> Route {
+    route(crate::linux_helper::installed().is_some(), is_root())
+}
+
 pub fn start_capture(tx: Sender<CapturedEvent>) -> Result<()> {
+    if current_route() == Route::Helper {
+        return crate::linux_helper::start_capture(tx);
+    }
     let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
-    let found = scan(&tx, &open);
-    if found == 0 {
-        // Devices aren't readable directly, as usual: the approved helper reads them.
-        if crate::linux_helper::installed().is_some() {
-            return crate::linux_helper::start_capture(tx);
-        }
+    if scan(&tx, &open) == 0 {
         anyhow::bail!(
             "no readable keyboards or mice under /dev/input; run `follow-me doctor` for how to fix this"
         );
     }
-    // Rescan so devices plugged in later are picked up.
     thread::spawn(move || loop {
         thread::sleep(RESCAN_INTERVAL);
         scan(&tx, &open);
@@ -168,13 +207,7 @@ fn raw(event_type: EventType, code: u16, value: i32) -> evdev::InputEvent {
 }
 
 pub fn new_injector() -> Result<Box<dyn Injector>> {
-    // Capture through the helper means playing through it too.
-    let writable = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/uinput")
-        .is_ok();
-    if crate::linux_helper::is_running() || !writable && crate::linux_helper::installed().is_some()
-    {
+    if crate::linux_helper::is_running() || current_route() == Route::Helper {
         return crate::linux_helper::new_injector();
     }
     let mut keys = AttributeSet::<KeyCode>::new();
@@ -216,11 +249,7 @@ impl Injector for UinputInjector {
                 vec![raw(EventType::KEY, info.evdev, down as i32)]
             }
             InputEvent::Button { button, down } => {
-                let (code, _) = BUTTONS
-                    .iter()
-                    .find(|(_, b)| *b == button)
-                    .expect("all buttons are mapped");
-                vec![raw(EventType::KEY, code.code(), down as i32)]
+                vec![raw(EventType::KEY, button_code(button), down as i32)]
             }
             InputEvent::MoveRel { dx, dy } => {
                 vec![
@@ -236,8 +265,7 @@ impl Injector for UinputInjector {
                     rel(RelativeAxisCode::REL_WHEEL, dy),
                 ]
             }
-            // Screen positions can't be set through a relative device. The
-            // player never sends this here because SUPPORTS_ABSOLUTE is false.
+            // Not sent here: SUPPORTS_ABSOLUTE is false.
             InputEvent::MoveAbs { .. } => return Ok(()),
         };
         self.device
@@ -246,14 +274,7 @@ impl Injector for UinputInjector {
     }
 
     fn home(&mut self) -> Result<()> {
-        // Far enough to cross any desktop. Sent in steps, since compositors
-        // may clamp or drop very large single jumps.
-        for _ in 0..60 {
-            self.inject(&InputEvent::MoveRel { dx: -400, dy: -400 })?;
-            thread::sleep(Duration::from_millis(2));
-        }
-        thread::sleep(Duration::from_millis(50));
-        Ok(())
+        home_relative(self)
     }
 
     fn supports_absolute(&self) -> bool {
@@ -302,8 +323,7 @@ fn x11_monitors() -> Result<Vec<Area>> {
 }
 
 /// Not every screen locker sets logind's hint (swaylock doesn't by default), so
-/// `Unlocked` is only as reliable as the desktop. See the README. Switched away
-/// from counts as locked, as what's typed then is someone's login.
+/// `Unlocked` is only as reliable as the desktop. See the README.
 pub fn lock_state() -> LockState {
     static LOGIND: Mutex<Option<Logind>> = Mutex::new(None);
     let mut logind = LOGIND.lock().unwrap_or_else(|e| e.into_inner());
@@ -431,7 +451,6 @@ impl SessionState {
     }
 }
 
-/// How to set up input, which the helper does with a password each start.
 const HELPER_SETUP: &str = "install the input helper, which asks for your password when follow-me starts:\n  cargo build --release && sudo tools/linux/install-input-helper.sh";
 
 fn is_wsl(kernel_version: &str) -> bool {
@@ -448,8 +467,6 @@ pub fn doctor() -> Vec<Check> {
         })
     };
 
-    // WSL has no access to the real keyboard and mouse, so the Linux setup
-    // steps below can't help there.
     let kernel = std::fs::read_to_string("/proc/version").unwrap_or_default();
     if is_wsl(&kernel) {
         add(
@@ -476,7 +493,7 @@ pub fn doctor() -> Vec<Check> {
                 path.display()
             ),
         );
-        let policy = Path::new("/usr/share/polkit-1/actions/org.followme.input.policy").exists();
+        let policy = Path::new(crate::linux_helper::POLICY).exists();
         add(
             "approval",
             if policy {
@@ -514,23 +531,37 @@ pub fn doctor() -> Vec<Check> {
                 "no polkit agent seems to be running, so nothing can ask for your password. KDE and GNOME start one; on Sway or Hyprland, start one such as polkit-kde-agent or lxpolkit".into()
             },
         );
-        if crate::linux_helper::is_running() {
-            add(
-                "capture",
-                CheckStatus::Ok,
-                "through the input helper".into(),
-            );
-        }
     }
 
-    let devices: Vec<(PathBuf, Device)> = evdev::enumerate()
-        .filter(|(_, d)| is_input_device(d))
-        .collect();
-    if devices.is_empty() && helper.is_some() {
+    let root = is_root();
+    if root {
+        add(
+            "sudo",
+            CheckStatus::Warn,
+            if helper.is_some() {
+                "running as root, so follow-me reads and writes devices itself, without the input helper's checks. Run it as yourself: it asks for your password instead".into()
+            } else {
+                "running as root. Install the input helper so follow-me can run as yourself".into()
+            },
+        );
+    }
+    let through_helper = route(helper.is_some(), root) == Route::Helper;
+    let devices: Vec<(PathBuf, Device)> = if through_helper {
+        Vec::new()
+    } else {
+        evdev::enumerate()
+            .filter(|(_, d)| is_input_device(d))
+            .collect()
+    };
+    if through_helper {
         add(
             "capture",
             CheckStatus::Ok,
-            "through the input helper, once approved".into(),
+            if crate::linux_helper::is_running() {
+                "through the input helper, from every keyboard and mouse".into()
+            } else {
+                "through the input helper, from every keyboard and mouse, once approved".into()
+            },
         );
     } else if devices.is_empty() {
         add(
@@ -551,26 +582,21 @@ pub fn doctor() -> Vec<Check> {
     }
 
     let explained = devices.is_empty();
-    let writable = std::fs::OpenOptions::new()
-        .write(true)
-        .open(Path::new("/dev/uinput"))
-        .is_ok();
-    if !writable && helper.is_some() {
+    if through_helper {
         add(
             "inject",
             CheckStatus::Ok,
             "through the input helper, once approved".into(),
         );
     } else {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .open(Path::new("/dev/uinput"))
-        {
+        match std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
             Ok(_) => add("inject", CheckStatus::Ok, "/dev/uinput is writable".into()),
             Err(e) => add(
                 "inject",
                 CheckStatus::Fail,
-                if explained {
+                if helper.is_some() {
+                    format!("cannot open /dev/uinput ({e}). Run follow-me as yourself, without sudo, and the input helper does this")
+                } else if explained {
                     format!("cannot open /dev/uinput ({e}). The setup above fixes this too.")
                 } else {
                     format!("cannot open /dev/uinput ({e}). To fix, {HELPER_SETUP}")
@@ -579,8 +605,6 @@ pub fn doctor() -> Vec<Check> {
         }
     }
 
-    // Touchpads report absolute positions that the desktop turns into pointer
-    // motion, which can't be captured here.
     let touchpads: Vec<String> = evdev::enumerate()
         .filter(|(_, d)| {
             d.supported_keys()
@@ -637,17 +661,41 @@ fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn systemd_unit(exe: &Path, args: &[String]) -> String {
+    let mut exec = systemd_quoted(&exe.display().to_string(), false);
+    exec.push_str(" daemon");
+    for a in args {
+        exec.push(' ');
+        exec.push_str(&systemd_quoted(a, true));
+    }
+    format!(
+        "[Unit]\nDescription=follow-me input automation daemon\n\n[Service]\nExecStart={exec}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
+    )
+}
+
+/// One `ExecStart` word that systemd reads back as `arg`. systemd doesn't
+/// expand `$` in the program's path, hence `dollars`.
+fn systemd_quoted(arg: &str, dollars: bool) -> String {
+    let mut word = String::with_capacity(arg.len() + 2);
+    word.push('"');
+    for c in arg.chars() {
+        match c {
+            '\\' => word.push_str("\\\\"),
+            '"' => word.push_str("\\\""),
+            '\n' => word.push_str("\\n"),
+            '%' => word.push_str("%%"),
+            '$' if dollars => word.push_str("$$"),
+            c => word.push(c),
+        }
+    }
+    word.push('"');
+    word
+}
+
 pub fn install_autostart(exe: &Path, args: &[String]) -> Result<String> {
     let path = unit_path()?;
-    let mut exec = format!("\"{}\" daemon", exe.display());
-    for a in args {
-        exec.push_str(&format!(" \"{a}\""));
-    }
-    let unit = format!(
-        "[Unit]\nDescription=follow-me input automation daemon\n\n[Service]\nExecStart={exec}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
-    );
     std::fs::create_dir_all(path.parent().context("unit path has a parent")?)?;
-    std::fs::write(&path, unit)?;
+    follow_core::templates::replace_file(&path, systemd_unit(exe, args).as_bytes())?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", "follow-me.service"])?;
     Ok(format!("installed and started {}", path.display()))
@@ -667,6 +715,72 @@ pub fn uninstall_autostart() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helper_reads_every_device_unless_follow_me_is_root() {
+        assert_eq!(route(true, false), Route::Helper);
+        // Root can read everything itself, and pkexec from root would leave
+        // the helper unsure whose session it's in.
+        assert_eq!(route(true, true), Route::Direct);
+        assert_eq!(route(false, false), Route::Direct);
+        assert_eq!(route(false, true), Route::Direct);
+    }
+
+    #[test]
+    fn the_service_runs_the_daemon_with_each_argument_quoted() {
+        let unit = systemd_unit(
+            Path::new("/home/jo/my bin/follow-me"),
+            &["--preset".into(), "my game".into()],
+        );
+        assert!(
+            unit.contains(
+                "\nExecStart=\"/home/jo/my bin/follow-me\" daemon \"--preset\" \"my game\"\n"
+            ),
+            "{unit}"
+        );
+        assert!(unit.contains("\nWantedBy=default.target\n"), "{unit}");
+    }
+
+    #[test]
+    fn awkward_service_arguments_are_escaped() {
+        let unit = systemd_unit(
+            Path::new("/home/jo/50% $off/follow-me"),
+            &[
+                r#"say "hi""#.into(),
+                r"C:\dir\".into(),
+                "100% $HOME ${X}".into(),
+                "two\nlines".into(),
+                String::new(),
+            ],
+        );
+        let exec = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap();
+        assert_eq!(
+            exec,
+            r#""/home/jo/50%% $off/follow-me" daemon "say \"hi\"" "C:\\dir\\" "100%% $$HOME $${X}" "two\nlines" """#
+        );
+    }
+
+    #[test]
+    fn buttons_and_keys_come_from_their_linux_codes() {
+        for (code, button) in BUTTONS {
+            assert_eq!(button_code(button), code.code());
+            assert_eq!(
+                key_event(code.code(), true),
+                Some(InputEvent::Button { button, down: true })
+            );
+        }
+        assert_eq!(
+            key_event(KeyCode::KEY_A.code(), false),
+            Some(InputEvent::Key {
+                key: Key::from_name("KeyA").unwrap(),
+                down: false
+            })
+        );
+        assert_eq!(key_event(KeyCode::KEY_POWER.code(), true), None);
+    }
 
     #[test]
     fn detects_wsl_from_the_kernel_version() {
@@ -690,7 +804,6 @@ mod tests {
         }
     }
 
-    /// Checks the hand-written key table against the evdev crate's own names.
     #[test]
     fn key_table_matches_evdev_names() {
         let special = [

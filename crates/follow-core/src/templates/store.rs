@@ -1,6 +1,5 @@
-//! Templates on disk, in `<config>/templates`. Only this and the modules under
-//! it touch those files, and every path is walked a part at a time, so that a
-//! link below the root is never followed.
+//! Templates on disk, in `<config>/templates`. Paths are walked a part at a
+//! time, so a link below the root is never followed.
 
 use super::files::{self, Child, Draft, What};
 use super::ids::{fold, Id};
@@ -14,7 +13,6 @@ pub enum Kind {
     Folder,
 }
 
-/// A template or folder that's there.
 #[derive(Debug)]
 pub struct Found {
     /// Spelt as on disk.
@@ -23,7 +21,6 @@ pub struct Found {
     pub(super) path: PathBuf,
 }
 
-/// A template that was read and checked.
 #[derive(Debug)]
 pub struct Installed {
     pub id: Id,
@@ -43,8 +40,7 @@ pub struct TemplateStore {
 }
 
 impl TemplateStore {
-    /// The store in a config folder. Its root may be a link, as that's the
-    /// user's own choice.
+    /// Its root may be a link, as that's the user's own choice.
     pub fn new(config: &Path) -> Self {
         TemplateStore {
             root: config.join("templates"),
@@ -55,13 +51,12 @@ impl TemplateStore {
         &self.root
     }
 
-    /// Looks an id up, ignoring case.
     pub fn find(&self, id: &Id) -> Result<Option<Found>> {
         self.look_up(id, false)
     }
 
     /// `exact_wins` lets one of several names that differ only in case be
-    /// removed, which is a way of fixing that.
+    /// removed, to fix that.
     pub(super) fn look_up(&self, id: &Id, exact_wins: bool) -> Result<Option<Found>> {
         let mut at = self.root.clone();
         let mut spelt = Vec::new();
@@ -104,12 +99,11 @@ impl TemplateStore {
         Ok(None)
     }
 
-    /// What's at `id`, which must be there.
     pub(super) fn must_find(&self, id: &Id) -> Result<Found> {
         self.find(id)?.with_context(|| not_found(id))
     }
 
-    /// Reads and checks a template. One that's broken gives [`Problems`].
+    /// One that's broken gives [`Problems`].
     pub fn load(&self, id: &Id) -> Result<Installed> {
         let found = self.must_find(id)?;
         if found.kind == Kind::Folder {
@@ -129,8 +123,7 @@ impl TemplateStore {
         })
     }
 
-    /// Saves a template's file exactly, if it's valid. One it replaces goes to
-    /// Removed.
+    /// Saves a template's file exactly, if it's valid.
     pub fn add(&self, id: &Id, bytes: &[u8], replace: bool) -> Result<Added> {
         format::parse(id.as_str(), bytes).map_err(Problems)?;
         match self.find(id)? {
@@ -167,19 +160,16 @@ impl TemplateStore {
         })
     }
 
-    /// What removing `id` would remove. An exact match wins, so that one of
-    /// two names that differ only in case can be removed.
     pub fn find_to_remove(&self, id: &Id) -> Result<Found> {
         self.look_up(id, true)?.with_context(|| not_found(id))
     }
 
-    /// Moves a template or folder to Removed, returning its entry there.
+    /// Returns its entry in Removed.
     pub fn remove(&self, found: &Found) -> Result<String> {
         Ok(removed::put_away(self, found)?.entry)
     }
 
-    /// Makes the folders an id is in. Returns the id spelt as on disk, and the
-    /// folder to write in.
+    /// Returns the id spelt as on disk, and the folder to write in.
     pub(super) fn make_folders(&self, id: &Id) -> Result<(Id, PathBuf)> {
         files::create_root(&self.root)?;
         let mut at = self.root.clone();

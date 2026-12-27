@@ -29,9 +29,8 @@ impl<W: Write> Recorder<W> {
         }
     }
 
-    /// Records an event, dropping what must not be replayed: hotkeys, OS key
-    /// auto-repeat, and releases of keys that were already down when recording
-    /// started (such as the tail of the start hotkey).
+    /// Drops hotkeys, auto-repeat, and releases of what was already down when
+    /// recording started.
     pub fn feed(&mut self, captured: &CapturedEvent) -> Result<()> {
         match self.accept(captured) {
             Some(event) => self.write(&event),
@@ -39,8 +38,7 @@ impl<W: Write> Recorder<W> {
         }
     }
 
-    /// The first half of [`Self::feed`], for holding events back: what to
-    /// record for an event, if anything.
+    /// The first half of [`Self::feed`], for holding events back.
     pub fn accept(&mut self, captured: &CapturedEvent) -> Option<TimedEvent> {
         let keep = match captured.event {
             InputEvent::Key { key, .. } if self.hotkeys.contains(key) => false,
@@ -77,13 +75,23 @@ mod tests {
     }
 
     #[test]
-    fn filters_hotkeys_autorepeat_and_orphan_releases() {
-        let hotkeys = Hotkeys {
-            record: k("F9"),
-            play_pause: k("F10"),
-            panic: k("F12"),
-            overlay: k("F8"),
+    fn a_button_already_down_when_recording_starts_isnt_released_in_it() {
+        let mut buf = Vec::new();
+        let writer = RecordingWriter::new(&mut buf, &Header::new(false)).unwrap();
+        let mut rec = Recorder::new(writer, 0, Hotkeys::default());
+        let left = |down| InputEvent::Button {
+            button: MouseButton::Left,
+            down,
         };
+        for (at_us, event) in [(1, left(false)), (2, left(true)), (3, left(false))] {
+            rec.feed(&CapturedEvent::new(at_us, event)).unwrap();
+        }
+        assert_eq!(rec.count, 2);
+    }
+
+    #[test]
+    fn filters_hotkeys_autorepeat_and_orphan_releases() {
+        let hotkeys = Hotkeys::default();
         let mut buf = Vec::new();
         {
             let writer = RecordingWriter::new(&mut buf, &Header::new(false)).unwrap();

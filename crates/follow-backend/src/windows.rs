@@ -5,13 +5,12 @@ use crate::{Check, CheckStatus, LockState};
 use anyhow::{bail, Context, Result};
 use follow_core::event::{mono_us, CapturedEvent, InputEvent, MouseButton};
 use follow_core::hub::{Decision, Entry, Matcher, Mods};
-use follow_core::keys::Key;
+use follow_core::keys::{Key, KeySet};
 use follow_core::player::Injector;
 use follow_core::screens::Area;
-use std::collections::BTreeSet;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::AtomicI32;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -52,16 +51,13 @@ pub const SUPPORTS_ABSOLUTE: bool = true;
 
 /// Marks our own events, on top of the flag Windows sets on injected input.
 const INJECT_TAG: usize = 0x464F_4C4C;
-const WHEEL_DELTA: i32 = 120;
 
 static SENDER: Mutex<Option<Sender<CapturedEvent>>> = Mutex::new(None);
-static HELD_KEYS: Mutex<BTreeSet<Key>> = Mutex::new(BTreeSet::new());
-/// The hub's combinations, matched in the hooks so triggers can be swallowed.
-static HUB: Mutex<Option<Matcher>> = Mutex::new(None);
-/// Pressed and released after a swallowed trigger while Alt or Win is held,
-/// so letting go of them alone doesn't open a menu or Start. Unassigned.
+static HELD_KEYS: Mutex<KeySet> = Mutex::new(KeySet::new());
+/// Matched in the hooks so triggers can be swallowed.
+static HUB: Mutex<Matcher> = Mutex::new(Matcher::new());
+/// Unassigned, for `hook::Reaction::mask`.
 const MASK_VK: u16 = 0xE8;
-// High-resolution wheels send fractions of a detent; keep the remainder.
 static WHEEL_Y: AtomicI32 = AtomicI32::new(0);
 static WHEEL_X: AtomicI32 = AtomicI32::new(0);
 
@@ -74,11 +70,7 @@ pub fn init() {
     }
 }
 
-fn emit(event: InputEvent) {
-    emit_hub(event, None);
-}
-
-fn emit_hub(event: InputEvent, hub: Option<u16>) {
+fn emit(event: InputEvent, hub: Option<u16>) {
     if let Some(tx) = SENDER.lock().unwrap().as_ref() {
         let mut captured = CapturedEvent::new(mono_us(), event);
         captured.hub = hub;
@@ -86,11 +78,8 @@ fn emit_hub(event: InputEvent, hub: Option<u16>) {
     }
 }
 
-/// What the hub makes of a physical event. `fresh` is false for a key's
-/// repeats, which only an active trigger's swallowing cares about.
 fn hub_decision(event: &InputEvent, fresh: bool) -> (Decision, Mods) {
-    let mut hub = HUB.lock().unwrap();
-    let matcher = hub.get_or_insert_with(Matcher::default);
+    let mut matcher = HUB.lock().unwrap();
     let decision = if fresh {
         matcher.on_event(event)
     } else {
@@ -117,40 +106,21 @@ fn send_mask_key() {
     unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
-/// Sends the event on, marked if it's the hub's, and says whether the hook
-/// should swallow it.
-fn pass_on(event: InputEvent, fresh: bool) -> bool {
+/// Whether the hook should swallow the event.
+fn pass_on(event: InputEvent, fresh: bool, physical: bool) -> bool {
     let (decision, mods) = hub_decision(&event, fresh);
-    match decision {
-        Decision::Pass => {
-            if fresh {
-                emit(event);
-            }
-            false
-        }
-        Decision::Hub { id, swallow } => {
-            if fresh {
-                emit_hub(event, Some(id));
-            }
-            let pressed = matches!(
-                event,
-                InputEvent::Key { down: true, .. } | InputEvent::Button { down: true, .. }
-            );
-            if swallow && fresh && pressed && (mods.has(Mods::ALT) || mods.has(Mods::WIN)) {
-                send_mask_key();
-            }
-            swallow
-        }
+    let reaction = crate::hook::react(decision, mods, &event, fresh, physical);
+    if let Some(hub) = reaction.send {
+        emit(event, hub);
     }
+    if reaction.mask {
+        send_mask_key();
+    }
+    reaction.swallow
 }
 
-/// Which combinations to match, or none. The triggers already held still have
-/// their releases swallowed.
 pub fn set_hub(table: Option<Vec<Entry>>) -> bool {
-    HUB.lock()
-        .unwrap()
-        .get_or_insert_with(Matcher::default)
-        .set_table(table.unwrap_or_default());
+    HUB.lock().unwrap().set_table(table.unwrap_or_default());
     true
 }
 
@@ -161,27 +131,23 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let ext = info.flags & LLKHF_EXTENDED != 0;
         // F13 to F24 by their key codes, as devices differ in the scan codes
         // they send for them.
-        let key = f_key_from_vk(info.vkCode).or_else(|| Key::from_scan(info.scanCode as u16, ext));
+        let key = crate::hook::f_key_from_vk(info.vkCode)
+            .or_else(|| Key::from_scan(info.scanCode as u16, ext));
         if info.flags & LLKHF_INJECTED != 0 {
             // Another program's, such as a mouse's software sending F13 for a
             // side button: the hub's if it matches, and never recorded or
             // counted as the user's. Never follow-me's own.
             if let (Some(key), false) = (key, info.dwExtraInfo == INJECT_TAG) {
-                if injected_for_hub(InputEvent::Key { key, down }) {
+                let fresh = note_held(&INJECTED_HELD, key, down);
+                if pass_on(InputEvent::Key { key, down }, fresh, false) {
                     return 1;
                 }
             }
         } else if let Some(key) = key {
             // Windows repeats key-down while a key is held. A repeated
             // hotkey would otherwise toggle recording or pause repeatedly.
-            let mut held = HELD_KEYS.lock().unwrap();
-            let changed = if down {
-                held.insert(key)
-            } else {
-                held.remove(&key)
-            };
-            drop(held);
-            if pass_on(InputEvent::Key { key, down }, changed) {
+            let changed = note_held(&HELD_KEYS, key, down);
+            if pass_on(InputEvent::Key { key, down }, changed, true) {
                 return 1;
             }
         }
@@ -189,50 +155,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
-/// F13 to F24 by their virtual-key codes, for devices that send no usual
-/// scan code for them.
-fn f_key_from_vk(vk: u32) -> Option<Key> {
-    const VK_F13: u32 = 0x7C;
-    const VK_F24: u32 = 0x87;
-    (VK_F13..=VK_F24)
-        .contains(&vk)
-        .then(|| Key::from_name(&format!("F{}", vk - VK_F13 + 13)))
-        .flatten()
-}
+static INJECTED_HELD: Mutex<KeySet> = Mutex::new(KeySet::new());
 
-/// Injected keys held, for telling a press from a repeat.
-static INJECTED_HELD: Mutex<BTreeSet<Key>> = Mutex::new(BTreeSet::new());
-
-/// Matches another program's injected key against the hub, and says whether
-/// to swallow it. Only hub triggers are passed on to follow-me.
-fn injected_for_hub(event: InputEvent) -> bool {
-    let InputEvent::Key { key, down } = event else {
-        return false;
-    };
-    let fresh = {
-        let mut held = INJECTED_HELD.lock().unwrap();
-        if down {
-            held.insert(key)
-        } else {
-            held.remove(&key)
-        }
-    };
-    let (decision, _) = hub_decision(&event, fresh);
-    match decision {
-        Decision::Pass => false,
-        Decision::Hub { id, swallow } => {
-            if fresh {
-                emit_hub(event, Some(id));
-            }
-            swallow
-        }
+/// Whether a key went down or up, rather than repeated.
+fn note_held(held: &Mutex<KeySet>, key: Key, down: bool) -> bool {
+    let mut held = held.lock().unwrap();
+    if down {
+        held.insert(key)
+    } else {
+        held.remove(key)
     }
-}
-
-fn carry_wheel(store: &AtomicI32, delta: i32) -> i32 {
-    let total = store.load(Ordering::Relaxed) + delta;
-    store.store(total % WHEEL_DELTA, Ordering::Relaxed);
-    total / WHEEL_DELTA
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -259,18 +191,20 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WM_MBUTTONUP => button(MouseButton::Middle, false),
                 WM_XBUTTONDOWN => button(x_button, true),
                 WM_XBUTTONUP => button(x_button, false),
-                WM_MOUSEWHEEL => match carry_wheel(&WHEEL_Y, i32::from(high as i16)) {
+                WM_MOUSEWHEEL => match crate::hook::carry_wheel(&WHEEL_Y, i32::from(high as i16)) {
                     0 => None,
                     dy => Some(InputEvent::Wheel { dx: 0, dy }),
                 },
-                WM_MOUSEHWHEEL => match carry_wheel(&WHEEL_X, i32::from(high as i16)) {
-                    0 => None,
-                    dx => Some(InputEvent::Wheel { dx, dy: 0 }),
-                },
+                WM_MOUSEHWHEEL => {
+                    match crate::hook::carry_wheel(&WHEEL_X, i32::from(high as i16)) {
+                        0 => None,
+                        dx => Some(InputEvent::Wheel { dx, dy: 0 }),
+                    }
+                }
                 _ => None,
             };
             if let Some(event) = event {
-                if pass_on(event, true) {
+                if pass_on(event, true, true) {
                     return 1;
                 }
             }
@@ -301,10 +235,11 @@ unsafe extern "system" fn window_proc(
             if u32::from(mouse.usFlags) & u32::from(MOUSE_MOVE_ABSOLUTE) == 0
                 && (mouse.lLastX != 0 || mouse.lLastY != 0)
             {
-                emit(InputEvent::MoveRel {
+                let event = InputEvent::MoveRel {
                     dx: mouse.lLastX,
                     dy: mouse.lLastY,
-                });
+                };
+                emit(event, None);
             }
         }
     }
@@ -491,7 +426,7 @@ impl Injector for SendInputInjector {
                     send(&[mouse_input(
                         0,
                         0,
-                        (dy * WHEEL_DELTA) as u32,
+                        (dy * crate::hook::WHEEL_DELTA) as u32,
                         MOUSEEVENTF_WHEEL,
                     )])?;
                 }
@@ -499,7 +434,7 @@ impl Injector for SendInputInjector {
                     send(&[mouse_input(
                         0,
                         0,
-                        (dx * WHEEL_DELTA) as u32,
+                        (dx * crate::hook::WHEEL_DELTA) as u32,
                         MOUSEEVENTF_HWHEEL,
                     )])?;
                 }
@@ -672,19 +607,19 @@ pub fn doctor() -> Vec<Check> {
             detail,
         })
     };
-    add(
-        "elevation",
-        if is_elevated() {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        if is_elevated() {
-            "running elevated, so elevated windows can be controlled too".into()
-        } else {
-            "not elevated: windows running as administrator won't receive input or be recorded. Run this terminal as administrator only if you need that".into()
-        },
-    );
+    if is_elevated() {
+        add(
+            "elevation",
+            CheckStatus::Ok,
+            "running elevated, so elevated windows can be controlled too".into(),
+        );
+    } else {
+        add(
+            "elevation",
+            CheckStatus::Warn,
+            "not elevated: windows running as administrator won't receive input or be recorded. Run this terminal as administrator only if you need that".into(),
+        );
+    }
     add(
         "lock detection",
         CheckStatus::Ok,
@@ -704,9 +639,17 @@ pub fn doctor() -> Vec<Check> {
 
 const TASK_NAME: &str = "follow-me";
 
+/// schtasks, without a console window flashing up.
+fn schtasks_command(args: &[&str]) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("schtasks");
+    command.args(args).creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn schtasks(args: &[&str]) -> Result<()> {
-    let out = std::process::Command::new("schtasks")
-        .args(args)
+    let out = schtasks_command(args)
         .output()
         .context("running schtasks")?;
     if !out.status.success() {
@@ -718,32 +661,96 @@ fn schtasks(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub fn install_autostart(exe: &std::path::Path, args: &[String]) -> Result<String> {
-    let mut command = format!("\"{}\" daemon", exe.display());
-    for a in args {
-        command.push_str(&format!(" \"{a}\""));
+/// Runs schtasks as administrator, which shows the UAC prompt, and waits for it.
+/// Its output can't be read, so a failure only has its exit code.
+fn schtasks_elevated(args: &[&str]) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    let verb = wide("runas");
+    let file = wide("schtasks.exe");
+    let params = wide(&crate::autostart::command_line(args));
+    // SAFETY: the strings outlive the call, and the process handle is closed.
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        if ShellExecuteExW(&mut info) == 0 {
+            if GetLastError() == ERROR_CANCELLED {
+                bail!("not done: administrator permission was refused");
+            }
+            bail!("couldn't run schtasks as administrator");
+        }
+        if info.hProcess.is_null() {
+            return Ok(());
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        if code != 0 {
+            bail!("schtasks failed as administrator (exit code {code})");
+        }
     }
-    schtasks(&[
-        "/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/TR", &command,
-    ])?;
+    Ok(())
+}
+
+fn schtasks_as_needed(args: &[&str]) -> Result<()> {
+    match schtasks(args) {
+        Err(_) if !is_elevated() => schtasks_elevated(args),
+        r => r,
+    }
+}
+
+/// `DOMAIN\user`, so the task is this user's even when another account
+/// approves the UAC prompt.
+fn current_user() -> Result<String> {
+    let user = std::env::var("USERNAME").context("USERNAME isn't set")?;
+    Ok(match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
+        _ => user,
+    })
+}
+
+/// Creates the login task, for this user only, from the XML that
+/// `autostart::logon_task_xml` builds.
+fn create_logon_task(exe: &std::path::Path, arguments: &str) -> Result<()> {
+    use crate::autostart::{logon_task_xml, utf16_file};
+    let xml = logon_task_xml(&current_user()?, &exe.display().to_string(), arguments);
+    let path = std::env::temp_dir().join(format!("follow-me-task-{}.xml", std::process::id()));
+    // A new temporary file, removed once schtasks has read it.
+    #[allow(clippy::disallowed_methods)]
+    std::fs::write(&path, utf16_file(&xml)).context("writing the task file")?;
+    let path_str = path.display().to_string();
+    let result = schtasks_as_needed(&["/Create", "/F", "/TN", TASK_NAME, "/XML", &path_str]);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+pub fn install_autostart(exe: &std::path::Path, args: &[String]) -> Result<String> {
+    create_logon_task(exe, &crate::autostart::daemon_arguments(args))?;
     Ok(format!(
         "created the \"{TASK_NAME}\" task, which starts at your next login"
     ))
 }
 
-/// Starts `<gui exe> --background` at login, in place of any daemon task.
+/// Replaces any daemon task.
 pub fn install_hub_autostart(exe: &std::path::Path) -> Result<String> {
-    let command = format!("\"{}\" --background", exe.display());
-    schtasks(&[
-        "/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/TR", &command,
-    ])?;
+    create_logon_task(exe, "--background")?;
     Ok("the hub starts when you log in".into())
 }
 
-/// Whether the login task starts the hub.
+/// Slow without administrator rights, a few seconds, so not for the UI thread.
 pub fn hub_autostart_installed() -> bool {
-    std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
+    schtasks_command(&["/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
         .output()
         .is_ok_and(|o| {
             o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--background")
@@ -799,7 +806,6 @@ fn quit_event() -> usize {
     *EVENT.get_or_init(|| unsafe { CreateEventW(null(), 1, 0, wide(QUIT_EVENT).as_ptr()) as usize })
 }
 
-/// Tells a background hub to stop.
 pub fn request_background_quit() {
     use windows_sys::Win32::System::Threading::SetEvent;
     let event = quit_event();
@@ -824,7 +830,6 @@ pub fn background_quit_requested() -> bool {
         }
 }
 
-/// Whether another program has registered a combination as its hotkey.
 pub fn taken_elsewhere(combo: &follow_core::hub::Combo) -> bool {
     use follow_core::hub::Trigger;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -865,7 +870,7 @@ pub fn taken_elsewhere(combo: &follow_core::hub::Combo) -> bool {
 }
 
 pub fn uninstall_autostart() -> Result<String> {
-    schtasks(&["/Delete", "/F", "/TN", TASK_NAME])?;
+    schtasks_as_needed(&["/Delete", "/F", "/TN", TASK_NAME])?;
     Ok(format!("removed the \"{TASK_NAME}\" task"))
 }
 
@@ -898,12 +903,21 @@ mod overlay {
 
     type Areas = Arc<Mutex<Vec<(i32, i32, i32, i32)>>>;
 
+    /// The next image to show, and the last one's buffer to copy the one after
+    /// into: a fresh whole-desktop buffer for each frame costs the GUI's thread
+    /// as much again as copying into it.
+    #[derive(Default)]
+    struct Frames {
+        next: Option<Vec<u8>>,
+        spare: Option<Vec<u8>>,
+    }
+
     /// Only the window thread reads these, through its window procedure.
     struct Shared {
         let_through: Areas,
         events: Sender<OverlayEvent>,
         wake: Arc<dyn Fn() + Send + Sync>,
-        frame: Arc<Mutex<Option<Vec<u8>>>>,
+        frame: Arc<Mutex<Frames>>,
         position: (i32, i32),
         size: (i32, i32),
         bitmap: HBITMAP,
@@ -916,7 +930,7 @@ mod overlay {
     }
 
     unsafe fn present(hwnd: HWND, s: &mut Shared) {
-        let Some(frame) = s.frame.lock().unwrap().take() else {
+        let Some(frame) = s.frame.lock().unwrap().next.take() else {
             return;
         };
         let bytes = s.size.0 as usize * s.size.1 as usize * 4;
@@ -925,12 +939,15 @@ mod overlay {
         }
         // Windows wants BGRA; the alpha is already premultiplied.
         let out = std::slice::from_raw_parts_mut(s.bits, bytes);
-        for (d, p) in out.chunks_exact_mut(4).zip(frame.chunks_exact(4)) {
-            d[0] = p[2];
-            d[1] = p[1];
-            d[2] = p[0];
-            d[3] = p[3];
+        for (d, &[r, g, b, a]) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(frame.as_chunks::<4>().0)
+        {
+            *d = [b, g, r, a];
         }
+        s.frame.lock().unwrap().spare = Some(frame);
         let screen = GetDC(null_mut());
         let at = POINT {
             x: s.position.0,
@@ -1140,7 +1157,7 @@ mod overlay {
         size: (i32, i32),
         events: Sender<OverlayEvent>,
         wake: Arc<dyn Fn() + Send + Sync>,
-        frame: Arc<Mutex<Option<Vec<u8>>>>,
+        frame: Arc<Mutex<Frames>>,
         let_through: Areas,
         ready: Sender<Result<Handle>>,
     ) {
@@ -1232,13 +1249,21 @@ mod overlay {
         let_through: Areas,
         hwnd: Handle,
         events: Receiver<OverlayEvent>,
-        frame: Arc<Mutex<Option<Vec<u8>>>>,
+        frame: Arc<Mutex<Frames>>,
         size: (i32, i32),
     }
 
     impl NativeOverlay for Overlay {
         fn show_frame(&mut self, rgba: &[u8]) {
-            *self.frame.lock().unwrap() = Some(rgba.to_vec());
+            let mut frames = self.frame.lock().unwrap();
+            let mut buffer = frames
+                .next
+                .take()
+                .or_else(|| frames.spare.take())
+                .unwrap_or_default();
+            buffer.clear();
+            buffer.extend_from_slice(rgba);
+            frames.next = Some(buffer);
             unsafe { PostMessageW(self.hwnd.0, WM_FRAME, 0, 0) };
         }
 
@@ -1275,7 +1300,7 @@ mod overlay {
         }
         let (event_tx, event_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let frame = Arc::new(Mutex::new(None));
+        let frame = Arc::new(Mutex::new(Frames::default()));
         let let_through = Areas::default();
         let (for_thread, areas) = (frame.clone(), let_through.clone());
         std::thread::spawn(move || {

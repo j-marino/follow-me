@@ -24,9 +24,8 @@ if ! getent group input >/dev/null; then
     exit 1
 fi
 
-# The user it runs as after opening the virtual device. It has no home, no
-# login and no password; the helper gives itself the input group as it
-# switches, so the user needn't be in it.
+# The helper gives itself the input group as it switches to this user, so the
+# user needn't be in it.
 if ! id follow-me-input >/dev/null 2>&1; then
     useradd --system --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin --comment "follow-me input helper" follow-me-input
@@ -38,7 +37,6 @@ install -d -o root -g root -m 0755 /usr/share/polkit-1/actions
 install -o root -g root -m 0644 "$here/org.followme.input.policy" \
     /usr/share/polkit-1/actions/org.followme.input.policy
 
-# The kernel module for virtual devices, now and at every boot.
 echo uinput > /etc/modules-load.d/follow-me-input.conf
 modprobe uinput || true
 

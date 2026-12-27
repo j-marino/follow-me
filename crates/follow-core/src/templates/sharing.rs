@@ -1,6 +1,4 @@
-//! Folders, moving, and sharing templates as files and folders. Importing
-//! checks everything before writing anything, so one bad file, a link or too
-//! much leaves the store as it was.
+//! Folders, moving, and sharing templates as files and folders.
 
 use super::files::{self, Draft, What};
 use super::ids::{fold, Id};
@@ -45,7 +43,7 @@ struct Incoming {
 }
 
 impl TemplateStore {
-    /// Makes a folder, with any it's in.
+    /// With any folders it's in.
     pub fn mkdir(&self, id: &Id) -> Result<Id> {
         match self.find(id)? {
             Some(found) if found.kind == Kind::Folder => return Ok(found.id),
@@ -56,11 +54,11 @@ impl TemplateStore {
             None => {}
         }
         let (spelt, dir) = self.make_folders(id)?;
-        files::create_folder(&dir.join(id_name(&spelt)))?;
+        files::create_folder(&dir.join(spelt.name()))?;
         Ok(spelt)
     }
 
-    /// Renames or moves a template or folder. Changing only the case works.
+    /// Renames or moves a template or folder.
     pub fn rename(&self, from: &Id, to: &Id) -> Result<Id> {
         let found = self.must_find(from)?;
         let (old, new) = (fold(found.id.as_str()), fold(to.as_str()));
@@ -79,7 +77,7 @@ impl TemplateStore {
             let dir = found.path.parent().context("it isn't in a folder")?;
             let between = dir.join(format!(".renaming-{}", std::process::id()));
             files::move_to(&found.path, &between)?;
-            let target = dir.join(file(id_name(to)));
+            let target = dir.join(file(to.name()));
             if let Err(e) = files::move_to(&between, &target) {
                 let _ = files::move_to(&between, &found.path);
                 return Err(e);
@@ -90,12 +88,11 @@ impl TemplateStore {
             bail!("\"{}\" is already taken: choose another name", there.id);
         }
         let (spelt, dir) = self.make_folders(to)?;
-        files::move_to(&found.path, &dir.join(file(id_name(&spelt))))?;
+        files::move_to(&found.path, &dir.join(file(spelt.name())))?;
         Ok(spelt)
     }
 
-    /// Copies a template, a folder or everything (`None`) out to `dest`, which
-    /// mustn't be there. Broken ones are left out, and said.
+    /// Copies a template, a folder or everything (`None`) out to a new `dest`.
     pub fn export(&self, id: Option<&Id>, dest: &Path) -> Result<Exported> {
         match fs::symlink_metadata(dest) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -134,7 +131,7 @@ impl TemplateStore {
     }
 
     /// Brings in a template file, or a folder of them with its folders, under
-    /// `into`. Everything is checked first, and nothing's written on a dry run.
+    /// `into`, checking everything before writing anything.
     pub fn import(
         &self,
         src: &Path,
@@ -198,10 +195,6 @@ impl TemplateStore {
     }
 }
 
-fn id_name(id: &Id) -> &str {
-    id.as_str().rsplit('/').next().unwrap_or(id.as_str())
-}
-
 fn first(problems: &[Problem]) -> String {
     problems.first().map_or(String::new(), |p| p.to_string())
 }
@@ -233,8 +226,7 @@ fn export_dir(from: &Path, to: &Path, prefix: &str, out: &mut Exported) -> Resul
     Ok(())
 }
 
-/// Reads and checks all of what's to be imported, refusing the lot on any
-/// problem.
+/// Refuses the lot on any problem.
 fn gather(src: &Path, base: &str) -> Result<Incoming> {
     let meta =
         fs::symlink_metadata(src).with_context(|| format!("can't read {}", src.display()))?;
@@ -364,24 +356,15 @@ fn walk(
 }
 
 #[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    struct Home(PathBuf);
-
-    impl Drop for Home {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn home(name: &str) -> (Home, TemplateStore) {
-        let root = std::env::temp_dir().join(format!("fm-sharing-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let store = TemplateStore::new(&root);
-        (Home(root), store)
+    fn home() -> (tempfile::TempDir, TemplateStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TemplateStore::new(dir.path());
+        (dir, store)
     }
 
     const WAIT: &str = "format = 1\n[[steps]]\naction = \"wait\"\nduration = \"1s\"\n";
@@ -419,15 +402,15 @@ mod tests {
 
     #[test]
     fn exporting_and_importing_gives_the_same_files_and_folders() {
-        let (a, from) = home("from");
+        let (a, from) = home();
         from.add(&id("game/moves/jump"), WAIT.as_bytes(), false)
             .unwrap();
         from.add(&id("game/walk"), WAIT.as_bytes(), false).unwrap();
         from.mkdir(&id("game/empty")).unwrap();
-        let out = a.0.join("out");
+        let out = a.path().join("out");
         let done = from.export(None, &out).unwrap();
         assert_eq!((done.templates, done.folders), (2, 3));
-        let (_b, to) = home("to");
+        let (_b, to) = home();
         let got = to.import(&out, None, OnTaken::Skip, false).unwrap();
         assert_eq!(got.added.len(), 2);
         assert_eq!(tree(&to.root), tree(&from.root));
@@ -439,10 +422,10 @@ mod tests {
 
     #[test]
     fn one_bad_file_or_a_link_leaves_the_store_untouched() {
-        let (a, store) = home("bad");
+        let (a, store) = home();
         store.add(&id("mine/keep"), WAIT.as_bytes(), false).unwrap();
         let before = tree(&store.root);
-        let src = a.0.join("incoming");
+        let src = a.path().join("incoming");
         fs::create_dir_all(src.join("pack")).unwrap();
         fs::write(src.join("pack/good.toml"), WAIT).unwrap();
         fs::write(src.join("pack/bad.toml"), "format = 1\n").unwrap();
@@ -470,9 +453,9 @@ mod tests {
 
     #[test]
     fn a_taken_name_is_skipped_numbered_or_replaced() {
-        let (a, store) = home("taken");
+        let (a, store) = home();
         store.add(&id("p/jump"), WAIT.as_bytes(), false).unwrap();
-        let file = a.0.join("jump.toml");
+        let file = a.path().join("jump.toml");
         let other = WAIT.replace("1s", "2s");
         fs::write(&file, &other).unwrap();
         let into = id("p");
@@ -500,7 +483,7 @@ mod tests {
 
     #[test]
     fn folders_rename_change_case_and_cant_move_into_themselves() {
-        let (_a, store) = home("mv");
+        let (_a, store) = home();
         store.add(&id("a/b/t"), WAIT.as_bytes(), false).unwrap();
         assert!(store.rename(&id("a"), &id("a/b/c")).is_err());
         store.rename(&id("a/b/t"), &id("a/b/T")).unwrap();

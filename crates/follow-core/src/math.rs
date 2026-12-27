@@ -1,9 +1,6 @@
 //! "Math mode": input described exactly rather than performed by hand.
 //!
-//! A script is a list of [`Step`]s compiled into an ordinary [`Recording`], so
-//! the player treats it like any other. Motion uses cumulative rounding, so a
-//! line's deltas add up to exactly its length and a full circle to exactly
-//! zero. Repeating them can't build up drift the way hand-made turns do.
+//! A script is a list of [`Step`]s compiled into an ordinary [`Recording`].
 
 use crate::duration::parse_us;
 use crate::event::{InputEvent, MouseButton, TimedEvent};
@@ -60,8 +57,7 @@ pub enum Step {
     },
     /// Move the mouse in a perfectly straight line, in mouse counts.
     Line { dx: f64, dy: f64, duration: String },
-    /// Move the mouse around a circle, starting from wherever it is. One whole
-    /// turn returns exactly to the start.
+    /// Move the mouse around a circle, starting from wherever it is.
     Circle {
         radius: f64,
         #[serde(default = "default_turns")]
@@ -142,11 +138,9 @@ fn finite(name: &str, value: f64) -> Result<f64> {
 struct Ctx {
     units_per_degree: Option<f64>,
     absolute: bool,
-    /// The first `move_to` written, for absolute motion. Motion needs one
-    /// written before it, and any that plays before it starts from there.
+    /// The first `move_to` written, where absolute motion starts from.
     placed: Option<(i64, i64)>,
-    /// The part of a count that rounding has held back, carried to the next step
-    /// so that fractional steps add up exactly.
+    /// The part of a count that rounding has held back, for the next step.
     carry: (f64, f64),
     work: u64,
     samples: u64,
@@ -169,9 +163,8 @@ fn known_keys(keys: &[Key]) -> Result<()> {
     }
 }
 
-/// Emits motion along `path`, which maps progress (0 to 1) to an offset from
-/// the start. Rounds the running total, not each delta, so error can't build up.
-/// It's always relative here, and [`place`] turns it into positions.
+/// Emits relative motion along `path`, which maps progress (0 to 1) to an
+/// offset from the start. Rounds the running total, not each delta.
 fn motion(
     out: &mut Vec<TimedEvent>,
     ctx: &mut Ctx,
@@ -225,7 +218,7 @@ fn motion(
 }
 
 /// Turns an absolute script's motion into screen positions, in the order it
-/// plays, so that movement at the same time combines.
+/// plays.
 fn place(events: &mut [TimedEvent], from: Option<(i64, i64)>) -> Result<()> {
     let mut cursor = from;
     for e in events {
@@ -255,7 +248,6 @@ fn press(out: &mut Vec<TimedEvent>, t: u64, keys: &[Key], buttons: &[MouseButton
         .map(|&button| InputEvent::Button { button, down });
     let mut events: Vec<InputEvent> = keys.chain(buttons).collect();
     if !down {
-        // Release in reverse, so modifiers come up last.
         events.reverse();
     }
     out.extend(events.into_iter().map(|event| TimedEvent { t, event }));
@@ -272,28 +264,23 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
             keys,
             buttons,
             duration,
+        }
+        | Step::Tap {
+            keys,
+            buttons,
+            hold: duration,
         } => {
             if keys.is_empty() && buttons.is_empty() {
-                bail!("hold needs at least one key or button");
+                let action = if matches!(step, Step::Hold { .. }) {
+                    "hold"
+                } else {
+                    "tap"
+                };
+                bail!("{action} needs at least one key or button");
             }
             known_keys(keys)?;
             ctx.sample((keys.len() + buttons.len()) as u64)?;
             let end = start.saturating_add(duration_of(duration)?);
-            press(out, start, keys, buttons, true);
-            press(out, end, keys, buttons, false);
-            end
-        }
-        Step::Tap {
-            keys,
-            buttons,
-            hold,
-        } => {
-            if keys.is_empty() && buttons.is_empty() {
-                bail!("tap needs at least one key or button");
-            }
-            known_keys(keys)?;
-            ctx.sample((keys.len() + buttons.len()) as u64)?;
-            let end = start.saturating_add(duration_of(hold)?);
             press(out, start, keys, buttons, true);
             press(out, end, keys, buttons, false);
             end
@@ -392,9 +379,8 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
             for s in steps {
                 let child = out.len();
                 end = end.max(compile_step(s, start, ctx, out)?);
-                // At equal times, motion goes first between the steps, but never
-                // before an input its own step put ahead of it: a click and then a
-                // move_to mustn't become a drag.
+                // At equal times motion goes first, but never ahead of an input
+                // its own step put before it: `inputs_then_a_move_to_keep_the_order_written`.
                 let (mut at, mut after_input) = (None, false);
                 for e in &out[child..] {
                     if at != Some(e.t) {
@@ -405,9 +391,6 @@ fn compile_step(step: &Step, start: u64, ctx: &mut Ctx, out: &mut Vec<TimedEvent
                 }
             }
             ctx.sample(ranked.len() as u64)?;
-            // Stable, so keys at the same time stay in the order they were written.
-            // A button released at the end of a line mustn't miss its last step, and
-            // one pressed at the end of a line should press where the line ends.
             ranked.sort_by_key(|(t, after_input, _)| (*t, *after_input));
             out.truncate(from);
             out.extend(ranked.into_iter().map(|(.., e)| e));
@@ -465,8 +448,6 @@ pub fn compile_with(
     if absolute {
         place(&mut events, ctx.placed)?;
     }
-    // The player takes a loop's length from its last event. This keeps a trailing
-    // wait, which would otherwise be lost.
     if events.last().is_none_or(|e| e.t < t) {
         events.push(TimedEvent {
             t,
@@ -514,8 +495,7 @@ pub fn correct(recording: &Recording, correction: MouseCorrection) -> Recording 
     out
 }
 
-/// Spreads the opposite of the net motion across every move, in proportion to
-/// time, so the correction is too gradual to notice and the total is exactly 0.
+/// Spreads the opposite of the net motion across every move.
 fn close_loop(events: &mut [TimedEvent]) {
     let mut net = (0i64, 0i64);
     let mut moves = 0u64;
@@ -1080,6 +1060,37 @@ mod tests {
         ];
         let r = compile_with(&scroll, None, true).unwrap();
         assert_eq!(r.events[1].event, InputEvent::Wheel { dx: 0, dy: 1 });
+    }
+
+    #[test]
+    fn a_press_at_the_end_of_a_line_presses_where_the_line_ends() {
+        let press_later = Step::Repeat {
+            count: 1,
+            steps: vec![
+                Step::Wait {
+                    duration: "80ms".into(),
+                },
+                tap_left("30ms"),
+            ],
+        };
+        for steps in [
+            vec![press_later.clone(), line(100.0, 0.0, "80ms")],
+            vec![line(100.0, 0.0, "80ms"), press_later],
+        ] {
+            let r = compile(&[Step::Together { steps }], None).unwrap();
+            let down = r
+                .events
+                .iter()
+                .position(|e| matches!(e.event, InputEvent::Button { down: true, .. }))
+                .unwrap();
+            assert_eq!(
+                net(&Recording {
+                    header: r.header.clone(),
+                    events: r.events[..down].to_vec(),
+                }),
+                (100, 0)
+            );
+        }
     }
 
     #[test]

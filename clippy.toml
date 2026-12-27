@@ -1,0 +1,6 @@
+# Saves go through `follow_core::templates::files::replace_file`, which writes
+# beside the file and renames over it, so a failed save leaves the old file.
+disallowed-methods = [
+  { path = "std::fs::write", reason = "write atomically with follow_core::templates::files::replace_file" },
+  { path = "std::fs::File::create", reason = "write atomically with follow_core::templates::files::replace_file" },
+]

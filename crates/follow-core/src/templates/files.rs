@@ -1,5 +1,4 @@
-//! The file operations a store is built from. None follows a link, opens
-//! anything but a regular file, or replaces what's there.
+//! The file operations a store is built from.
 
 use super::limits;
 use anyhow::{bail, Context, Result};
@@ -56,7 +55,7 @@ impl Child {
     }
 }
 
-/// A file's name without `.toml`, in any case.
+/// Without `.toml`, in any case.
 pub(super) fn without_toml(file_name: &str) -> Option<&str> {
     let at = file_name.len().checked_sub(".toml".len())?;
     let extension = file_name.get(at..)?;
@@ -226,10 +225,8 @@ impl Drop for Draft {
     }
 }
 
-/// Replaces a file whole: written beside it, then renamed over it, so a write
-/// that fails leaves the old one as it was. A link there is replaced, not
-/// followed.
-pub(crate) fn replace_file(target: &Path, bytes: &[u8]) -> Result<()> {
+/// Replaces a file whole, by writing beside it and renaming over it.
+pub fn replace_file(target: &Path, bytes: &[u8]) -> Result<()> {
     let dir = target
         .parent()
         .with_context(|| format!("{} isn't in a folder", target.display()))?;
@@ -287,5 +284,49 @@ pub(crate) mod interrupt {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_the_old_file_and_no_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.toml");
+        fs::write(&target, "old").unwrap();
+        interrupt::rename_after(0);
+        assert!(replace_file(&target, b"new").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(names(dir.path()), ["a.toml"]);
+        replace_file(&target, b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(names(dir.path()), ["a.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_replaced_rather_than_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, "theirs").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        replace_file(&link, b"ours").unwrap();
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"theirs");
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&link).unwrap(), b"ours");
     }
 }

@@ -1,4 +1,3 @@
-// No console window on Windows, except in debug builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod amend_view;
@@ -9,6 +8,7 @@ mod hub_view;
 mod manager;
 mod monitor;
 mod pacing;
+mod popout;
 mod preview;
 mod scene;
 mod steps;
@@ -31,9 +31,8 @@ fn main() -> eframe::Result {
             .with_title("follow-me")
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([760.0, 480.0])
-            // On Linux, the overlay is an egui window, and this picks a display mode
-            // that allows it to be transparent. Windows uses a layered window, so
-            // its main window needs nothing special.
+            // Picks a display mode that lets the egui overlay window be see-through.
+            // Windows' overlay is a layered window instead.
             .with_transparent(cfg!(not(windows))),
         ..Default::default()
     };

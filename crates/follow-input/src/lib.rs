@@ -1,31 +1,21 @@
-//! What follow-me and its input helper say to each other, and the rules the
-//! helper keeps whatever follow-me asks. The helper is the only part that can
-//! read or write input devices, so these rules hold even if follow-me hangs or
-//! has a bug.
-//!
-//! Messages are fixed-size frames, so there's nothing to parse that could be
-//! long, nested or partial. Anything unexpected closes the connection.
+//! The protocol between follow-me and its input helper, and `Gate`, the rules
+//! the helper keeps whatever follow-me asks. Frames are fixed-size so there's
+//! nothing long, nested or partial to parse.
 
 use std::collections::BTreeSet;
 
 pub const VERSION: u8 = 1;
 pub const FRAME: usize = 16;
 
-/// The Linux code for the left mouse button, which stands in for any key or
-/// button while a script plays, so what you type isn't passed on.
+pub const DEVICE_NAME: &str = "follow-me virtual input";
 pub const BTN_LEFT: u16 = 0x110;
 
-/// What follow-me needs to see, which is all the helper passes on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// The four hotkeys only.
+    #[default]
     Idle,
-    /// The next key pressed, for choosing a hotkey, then back to idle.
     ChooseKey,
-    /// Everything.
     Record,
-    /// The hotkeys, that a key or button went down or up without which, the
-    /// wheel, and motion: what stopping on your input and reversal need.
     Play,
 }
 
@@ -50,8 +40,6 @@ impl Mode {
     }
 }
 
-/// The hotkeys, as Linux key codes. The panic key is the one the helper acts
-/// on itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hotkeys {
     pub record: u16,
@@ -66,59 +54,29 @@ impl Hotkeys {
     }
 }
 
-/// From follow-me to the helper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
-    Hello {
-        version: u8,
-    },
+    Hello { version: u8 },
     SetMode(Mode),
     SetHotkeys(Hotkeys),
-    Key {
-        code: u16,
-        down: bool,
-    },
-    Motion {
-        dx: i32,
-        dy: i32,
-    },
-    Wheel {
-        dx: i32,
-        dy: i32,
-    },
+    Key { code: u16, down: bool },
+    Motion { dx: i32, dy: i32 },
+    Wheel { dx: i32, dy: i32 },
     ReleaseAll,
-    /// Only honoured by a helper started for tests, without root: input as if
-    /// from a device.
     FakePhysical(Physical),
 }
 
-/// From the helper to follow-me.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
-    Ready {
-        version: u8,
-    },
-    Key {
-        code: u16,
-        down: bool,
-    },
-    Motion {
-        dx: i32,
-        dy: i32,
-    },
-    Wheel {
-        dx: i32,
-        dy: i32,
-    },
-    /// The panic key was pressed: nothing is sent until a new run begins.
+    Ready { version: u8 },
+    Key { code: u16, down: bool },
+    Motion { dx: i32, dy: i32 },
+    Wheel { dx: i32, dy: i32 },
     Halted,
-    /// The screen locked, or the session stopped being the active one.
     Paused(bool),
-    /// A helper started for tests says what it would have sent to the device.
     FakeSent(Physical),
 }
 
-/// Input as a device gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Physical {
     Key { code: u16, down: bool },
@@ -156,11 +114,12 @@ fn down(v: i32) -> Option<bool> {
     }
 }
 
-/// Movement a device could plausibly give, or a script send, in one report.
+/// More than a device or a script gives in one report.
 const MOST_MOTION: i32 = 100_000;
 
 fn motion(dx: i32, dy: i32) -> Option<(i32, i32)> {
-    (dx.abs() <= MOST_MOTION && dy.abs() <= MOST_MOTION).then_some((dx, dy))
+    let range = -MOST_MOTION..=MOST_MOTION;
+    (range.contains(&dx) && range.contains(&dy)).then_some((dx, dy))
 }
 
 fn physical(kind: u8, a: i32, b: i32) -> Option<Physical> {
@@ -294,66 +253,40 @@ impl Reply {
     }
 }
 
-/// Requests a second, at most. Playback sends one per event, and a script
-/// with events 1 ms apart is 1,000 a second.
+/// Playback sends one request per event; a script with events 1 ms apart is
+/// 1,000 a second (`a_script_at_one_event_a_millisecond_is_not_throttled`).
 pub const MOST_PER_SECOND: u32 = 5_000;
 
-/// The helper's rules, kept apart from devices and sockets so they can be
-/// tested. It's told what happens, and says what to pass on and what to write.
-#[derive(Debug)]
+/// The helper's rules, apart from devices and sockets so they can be tested.
+#[derive(Debug, Default)]
 pub struct Gate {
     mode: Mode,
     hotkeys: Hotkeys,
-    /// After the panic key, nothing is written until a new run begins.
     halted: bool,
-    /// Locked, or not the active session: nothing is read or written.
     paused: bool,
-    /// What's been pressed through the virtual device and not let go, in the
-    /// order it went down.
+    /// In the order pressed, so release_all lets go of modifiers last.
     held: Vec<u16>,
-    /// Physical keys and buttons down while playing, passed on anonymously, so
-    /// a release is only passed on for a press that was.
     hidden_down: BTreeSet<u16>,
     window_start_us: u64,
     in_window: u32,
 }
 
-/// What the helper does about something.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
-    /// For follow-me.
     pub replies: Vec<Reply>,
-    /// For the virtual device.
     pub writes: Vec<Physical>,
-    /// The connection must close.
     pub close: bool,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Gate {
     pub fn new() -> Gate {
-        Gate {
-            mode: Mode::Idle,
-            hotkeys: Hotkeys::default(),
-            halted: false,
-            paused: false,
-            held: Vec::new(),
-            hidden_down: BTreeSet::new(),
-            window_start_us: 0,
-            in_window: 0,
-        }
+        Gate::default()
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    /// Lets go of everything pressed through the virtual device, modifiers last.
     fn release_all(&mut self) -> Vec<Physical> {
         let held = std::mem::take(&mut self.held);
         held.into_iter()
@@ -362,7 +295,6 @@ impl Gate {
             .collect()
     }
 
-    /// Input from a real device.
     pub fn physical(&mut self, input: Physical) -> Outcome {
         let mut out = Outcome::default();
         if self.paused {
@@ -385,7 +317,6 @@ impl Gate {
                 Some(Physical::Key { code, down: true })
             }
             (Mode::Play, Physical::Key { code, down }) => {
-                // Which key isn't said, and a release only for a press passed on.
                 let known = if down {
                     self.hidden_down.insert(code)
                 } else {
@@ -409,7 +340,6 @@ impl Gate {
         out
     }
 
-    /// A request from follow-me, at `now_us`.
     pub fn request(&mut self, request: Request, now_us: u64, fake: bool) -> Outcome {
         let mut out = Outcome::default();
         if now_us.saturating_sub(self.window_start_us) >= 1_000_000 {
@@ -431,7 +361,6 @@ impl Gate {
                 }
             }
             Request::SetMode(mode) => {
-                // A new run is the only way out of a panic stop.
                 if mode == Mode::Play && self.mode != Mode::Play {
                     self.halted = false;
                 }
@@ -472,13 +401,10 @@ impl Gate {
         out
     }
 
-    /// Only while playing, not stopped by the panic key, and unlocked.
     fn writable(&self) -> bool {
         self.mode == Mode::Play && !self.halted && !self.paused
     }
 
-    /// The screen locked or the session changed: let go of everything and stop
-    /// reading and writing, until it's back.
     pub fn set_paused(&mut self, paused: bool) -> Outcome {
         let mut out = Outcome::default();
         if paused == self.paused {
@@ -558,6 +484,66 @@ mod tests {
         }
     }
 
+    /// An installed helper and a newer follow-me must agree on every byte:
+    /// change a frame, VERSION and this test together.
+    #[test]
+    fn the_wire_format_is_pinned() {
+        assert_eq!((VERSION, FRAME), (1, 16));
+        assert_eq!(
+            Request::Hello { version: 1 }.encode(),
+            [1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            Request::SetHotkeys(Hotkeys {
+                record: 0x43,
+                play: 0x44,
+                panic: 0x58,
+                overlay: 0x42,
+            })
+            .encode(),
+            [1, 3, 0, 0, 0x43, 0, 0x44, 0, 0x58, 0, 0x42, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            Request::Motion { dx: -2, dy: 258 }.encode(),
+            [1, 5, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 2, 1, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            Request::FakePhysical(Physical::Wheel { dx: 1, dy: 0 }).encode(),
+            [1, 100, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]
+        );
+        let kinds = |frames: &[[u8; FRAME]]| frames.iter().map(|f| f[1]).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(&[
+                Request::SetMode(Mode::Play).encode(),
+                Request::Key {
+                    code: 30,
+                    down: true
+                }
+                .encode(),
+                Request::Wheel { dx: 0, dy: 1 }.encode(),
+                Request::ReleaseAll.encode(),
+            ]),
+            [2, 4, 6, 7]
+        );
+        assert_eq!(Request::SetMode(Mode::Play).encode()[4], 3);
+        assert_eq!(
+            kinds(&[
+                Reply::Ready { version: 1 }.encode(),
+                Reply::Key {
+                    code: 30,
+                    down: true
+                }
+                .encode(),
+                Reply::Motion { dx: 1, dy: 1 }.encode(),
+                Reply::Wheel { dx: 1, dy: 1 }.encode(),
+                Reply::Halted.encode(),
+                Reply::Paused(true).encode(),
+                Reply::FakeSent(key(A, true)).encode(),
+            ]),
+            [64, 65, 66, 67, 68, 69, 101]
+        );
+    }
+
     #[test]
     fn anything_odd_is_refused() {
         let mut seed = 9u64;
@@ -574,7 +560,6 @@ mod tests {
                 bytes[2] = 0;
                 bytes[3] = 0;
             }
-            // Whatever it is, it either decodes to the same frame or not at all.
             if let Some(r) = Request::decode(&bytes) {
                 assert_eq!(Request::decode(&r.encode()), Some(r));
             }
@@ -865,5 +850,38 @@ mod tests {
                 .replies,
             [Reply::Ready { version: VERSION }]
         );
+    }
+
+    #[test]
+    fn motion_beyond_most_motion_is_refused() {
+        let ok = Request::Motion {
+            dx: MOST_MOTION,
+            dy: -MOST_MOTION,
+        };
+        assert_eq!(Request::decode(&ok.encode()), Some(ok));
+        for (dx, dy) in [(MOST_MOTION + 1, 0), (0, -MOST_MOTION - 1), (i32::MIN, 0)] {
+            assert_eq!(Request::decode(&Request::Motion { dx, dy }.encode()), None);
+            assert_eq!(Request::decode(&Request::Wheel { dx, dy }.encode()), None);
+            assert_eq!(Reply::decode(&Reply::Motion { dx, dy }.encode()), None);
+        }
+    }
+
+    #[test]
+    fn a_script_at_one_event_a_millisecond_is_not_throttled() {
+        let mut g = gate(Mode::Play);
+        for ms in 0..3_000u64 {
+            let out = g.request(Request::Motion { dx: 1, dy: 0 }, ms * 1_000, false);
+            assert!(!out.close && out.writes.len() == 1);
+        }
+    }
+
+    #[test]
+    fn a_new_gate_is_idle_and_writes_nothing() {
+        let mut g = Gate::new();
+        assert_eq!(g.mode(), Mode::Idle);
+        assert!(g
+            .request(Request::Motion { dx: 1, dy: 0 }, 0, false)
+            .writes
+            .is_empty());
     }
 }

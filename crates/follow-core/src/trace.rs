@@ -67,12 +67,31 @@ impl Mask {
             && self.set[y as usize * self.width + x as usize]
     }
 
+    fn clear(&mut self, x: i64, y: i64) {
+        self.set[y as usize * self.width + x as usize] = false;
+    }
+
+    /// How many drawn pixels touch this one.
+    fn degree(&self, x: i64, y: i64) -> usize {
+        NEIGHBOURS
+            .iter()
+            .filter(|(dx, dy)| self.at(x + dx, y + dy))
+            .count()
+    }
+
+    /// Row by row, which `remove_corners` relies on.
+    fn drawn(&self) -> Vec<(i64, i64)> {
+        (0..self.height as i64)
+            .flat_map(|y| (0..self.width as i64).map(move |x| (x, y)))
+            .filter(|&(x, y)| self.at(x, y))
+            .collect()
+    }
+
     pub fn count(&self) -> usize {
         self.set.iter().filter(|s| **s).count()
     }
 }
 
-/// Decodes a PNG and works out which pixels are drawn.
 pub fn decode_png(bytes: &[u8]) -> Result<Mask> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     // Also expands palette transparency into an alpha channel.
@@ -131,10 +150,7 @@ const NEIGHBOURS: [(i64, i64); 8] = [
 /// Zhang-Suen thinning: reduces thick lines to one pixel wide, down their middle.
 /// Only looks at drawn pixels, as most of an image is empty.
 fn thin(mask: &mut Mask) {
-    let mut pixels: Vec<(i64, i64)> = (0..mask.height)
-        .flat_map(|y| (0..mask.width).map(move |x| (x as i64, y as i64)))
-        .filter(|&(x, y)| mask.at(x, y))
-        .collect();
+    let mut pixels = mask.drawn();
     loop {
         let mut changed = false;
         for pass in 0..2 {
@@ -162,9 +178,9 @@ fn thin(mask: &mut Mask) {
                     doomed.push((x, y));
                 }
             }
+            changed |= !doomed.is_empty();
             for &(x, y) in &doomed {
-                mask.set[y as usize * mask.width + x as usize] = false;
-                changed = true;
+                mask.clear(x, y);
             }
         }
         if !changed {
@@ -177,18 +193,13 @@ fn thin(mask: &mut Mask) {
 /// Thinning can leave staircase corners, where a pixel joins two others that
 /// already touch diagonally. They look like junctions, so remove them.
 fn remove_corners(mask: &mut Mask) {
-    for y in 0..mask.height as i64 {
-        for x in 0..mask.width as i64 {
-            if !mask.at(x, y) {
-                continue;
-            }
-            for (h, v) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
-                // Set on two orthogonal sides, with nothing on the opposite corner.
-                if mask.at(x + h, y) && mask.at(x, y + v) && !mask.at(x - h, y - v) {
-                    mask.set[y as usize * mask.width + x as usize] = false;
-                    break;
-                }
-            }
+    // Each removal changes what the next pixel sees.
+    for (x, y) in mask.drawn() {
+        let corner = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+            .iter()
+            .any(|(h, v)| mask.at(x + h, y) && mask.at(x, y + v) && !mask.at(x - h, y - v));
+        if corner {
+            mask.clear(x, y);
         }
     }
 }
@@ -197,16 +208,8 @@ fn remove_corners(mask: &mut Mask) {
 /// and, if that's close, erases the way there. A stand-alone short line has no
 /// junction, so it's left for the stroke filter to judge.
 fn prune_spurs(mask: &mut Mask) {
-    let degree = |m: &Mask, x: i64, y: i64| {
-        NEIGHBOURS
-            .iter()
-            .filter(|(dx, dy)| m.at(x + dx, y + dy))
-            .count()
-    };
-    let ends: Vec<(i64, i64)> = (0..mask.height as i64)
-        .flat_map(|y| (0..mask.width as i64).map(move |x| (x, y)))
-        .filter(|&(x, y)| mask.at(x, y) && degree(mask, x, y) == 1)
-        .collect();
+    let mut ends = mask.drawn();
+    ends.retain(|&(x, y)| mask.degree(x, y) == 1);
     for (sx, sy) in ends {
         let mut walked = vec![(sx, sy)];
         let (mut x, mut y) = (sx, sy);
@@ -222,7 +225,7 @@ fn prune_spurs(mask: &mut Mask) {
             match next.as_slice() {
                 [] => break false,
                 [only] => {
-                    if degree(mask, only.0, only.1) >= 3 {
+                    if mask.degree(only.0, only.1) >= 3 {
                         break true;
                     }
                     (x, y) = *only;
@@ -233,7 +236,7 @@ fn prune_spurs(mask: &mut Mask) {
         };
         if reached_junction {
             for (px, py) in walked {
-                mask.set[py as usize * mask.width + px as usize] = false;
+                mask.clear(px, py);
             }
         }
     }
@@ -246,24 +249,11 @@ type Stroke = Vec<(i64, i64)>;
 fn follow_lines(mask: &Mask) -> Vec<Stroke> {
     let index = |x: i64, y: i64| y as usize * mask.width + x as usize;
     let mut visited = vec![false; mask.set.len()];
-    let pixels: Vec<(i64, i64)> = (0..mask.height)
-        .flat_map(|y| (0..mask.width).map(move |x| (x as i64, y as i64)))
-        .filter(|&(x, y)| mask.at(x, y))
-        .collect();
-    let degree = |x: i64, y: i64| {
-        NEIGHBOURS
-            .iter()
-            .filter(|(dx, dy)| mask.at(x + dx, y + dy))
-            .count()
-    };
+    let pixels = mask.drawn();
     // Line ends first, so lines are followed end to end, then whatever's left,
     // which is closed loops.
-    let ends: Vec<(i64, i64)> = pixels
-        .iter()
-        .copied()
-        .filter(|&(x, y)| degree(x, y) == 1)
-        .collect();
-    let starts = ends.into_iter().chain(pixels.iter().copied());
+    let ends = pixels.iter().filter(|&&(x, y)| mask.degree(x, y) == 1);
+    let starts = ends.chain(&pixels).copied();
 
     let mut strokes = Vec::new();
     for (sx, sy) in starts {
@@ -385,7 +375,7 @@ fn order(mut strokes: Vec<Stroke>) -> Vec<Stroke> {
     out
 }
 
-/// The lines drawn on an image, in the order they'll be followed, in image pixels.
+/// The lines drawn on an image, in the order they'll be followed.
 pub fn trace(mut mask: Mask) -> Vec<Stroke> {
     thin(&mut mask);
     remove_corners(&mut mask);
@@ -453,10 +443,8 @@ impl Writer {
     }
 }
 
-/// Turns traced lines into a recording.
-///
-/// With `supports_absolute` false, a screen placement uses the same corner-based
-/// positioning as absolute recordings on Wayland.
+/// Without `supports_absolute`, a screen placement is homed, as absolute
+/// recordings are on Wayland.
 pub fn to_recording(
     strokes: &[Stroke],
     options: &TraceOptions,
@@ -469,7 +457,6 @@ pub fn to_recording(
         bail!("no lines were found in this image");
     };
     let (offset, absolute, homed, start) = match options.placement {
-        // The script begins at the first line's start, wherever the pointer is.
         Placement::FromCursor => ((-first.0, -first.1), false, false, (0.0, 0.0)),
         Placement::Screen { x, y } if supports_absolute => {
             let at = (
@@ -550,9 +537,7 @@ mod tests {
     #[test]
     fn a_thin_straight_line_becomes_two_points() {
         let s = strokes_of(&png_of(200, 50, |x, y| y == 20 && (30..150).contains(&x)));
-        assert_eq!(s.len(), 1);
-        assert_eq!(s[0].len(), 2, "{:?}", s[0]);
-        assert_eq!(s[0], vec![(30, 20), (149, 20)]);
+        assert_eq!(s, vec![vec![(30, 20), (149, 20)]]);
     }
 
     #[test]
@@ -607,8 +592,7 @@ mod tests {
         let s = strokes_of(&png_of(120, 120, |x, y| {
             (y == 20 && (10..110).contains(&x)) || (x == 60 && (20..100).contains(&y))
         }));
-        let total: usize = s.len();
-        assert_eq!(total, 2, "{s:?}");
+        assert_eq!(s.len(), 2, "{s:?}");
         let touching = s
             .iter()
             .flatten()
@@ -644,6 +628,21 @@ mod tests {
                 .unwrap();
         }
         assert!(err(&opaque).contains("transparency"));
+    }
+
+    #[test]
+    fn an_image_over_100_megapixels_is_refused_before_it_is_read() {
+        // The start of the data is all there is, as the size is refused first.
+        let mut big = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut big, 20_000, 5_001);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_chunk(png::chunk::IDAT, &[0x78, 0x9c]).unwrap();
+        }
+        let err = format!("{:#}", decode_png(&big).err().unwrap());
+        assert!(err.contains("the limit is 100 megapixels"), "{err}");
     }
 
     #[test]

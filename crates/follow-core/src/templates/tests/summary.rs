@@ -126,3 +126,20 @@ fn modifiers_cant_hide_one_another() {
     let long = summarise("[[steps]]\naction = \"together\"\nsteps = [{ action = \"hold\", keys = [\"ShiftLeft\"], duration = \"9s\" }, { action = \"tap\", keys = [\"KeyA\"] }]");
     assert_eq!(long.inputs, ["ShiftLeft (held 9.000s)", "ShiftLeft+KeyA"]);
 }
+
+#[test]
+fn a_summary_never_calls_a_template_safe() {
+    let mut all = vec![
+        summary(&parse("example", EXAMPLE.as_bytes()).unwrap()).unwrap(),
+        summarise("[[steps]]\naction = \"wait\"\nduration = \"1s\""),
+        summarise(&typing("hello")),
+    ];
+    all.push(summarise(&typing("ls\n")));
+    for found in all {
+        let mut text = found.to_string();
+        for line in found.warnings.iter().chain(&found.calibration) {
+            text += line;
+        }
+        assert!(!text.to_lowercase().contains("safe"), "{text}");
+    }
+}

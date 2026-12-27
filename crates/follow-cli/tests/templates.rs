@@ -1,4 +1,6 @@
 //! `follow-me templates`, run as the real binary on a folder of its own.
+// Tests set up files directly; only saves need to be atomic.
+#![allow(clippy::disallowed_methods)]
 
 use std::fs;
 use std::io::{Read, Write};

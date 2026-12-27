@@ -19,6 +19,7 @@ The programs are then in `target/release`. Each time follow-me starts, your desk
 - **While nothing's recording or playing,** it sees only its four hotkeys. **While a script plays,** it sees the hotkeys, and only that some key or button moved, not which, so it can stop when you touch them. **Only recording** sees what you type.
 - **F12, locking the screen or switching user** let go of everything and stop it sending, whatever state follow-me is in.
 - It can't stop a program that shows the same password prompt, if you approve it, or one that changes follow-me before it starts.
+- Don't start follow-me itself with `sudo`. It then reads and writes devices itself, without the helper's checks; approve the password prompt instead.
 - `sudo tools/linux/uninstall-input-helper.sh` removes it. `follow-me doctor` checks it, including that something can ask for your password (KDE and GNOME have one; on Sway or Hyprland start a polkit agent).
 
 ### Where things are kept
@@ -137,8 +138,8 @@ The **Editor** draws the mouse's path, thick and orange where a button is held, 
 | Tool | Key | What it does |
 |---|---|---|
 | **Select** | V | Drag a line to bend it (**Bend width** sets the spread). Drag a click to move it, or Shift-drag to slide it along the line |
-| **Box** | B | Drag a box to select what's in it, or click a stroke (again for the one under it). Shift adds, Ctrl takes away, Ctrl+A takes everything, Esc clears. **Del** or **Cut** removes it, closing up the time unless **Close up** is off, which leaves a wait. With **After it** on *stays put*, the mouse moves back across the gap so what follows keeps its place. The selection shows on the bar too. With Select, Shift-drag empty space for a box |
-| **Shape** | (with Box or Select) | A selection has a frame: drag inside it (Box) to move it, a corner to resize in proportion (Shift frees it), a side to stretch one way, or the knob above to turn it (Shift snaps to 15°). Arrow keys nudge it by 1, or 10 with Shift. **Shape** in the selection row flips, turns by 90° and resizes by a percentage. Moving all of a relative script only moves where it's shown to start, as it plays from wherever the pointer is. Joins that would be too fast for the pointer are slowed, and a note says how much time that adds |
+| **Box** | B | Drag a box to select what's in it, or click a stroke (again for the one under it). Shift adds, Ctrl takes away, Ctrl+A takes everything, Esc clears. **Del** or **Cut** removes it, all of it if everything's selected, closing up the time unless **Close up** is off, which leaves a wait. With **After it** on *stays put*, the mouse moves back across the gap so what follows keeps its place. The selection shows on the bar too. With Select, Shift-drag empty space for a box |
+| **Shape** | (with Box or Select) | A selection has a frame: drag inside it (Box) to move it, a corner to resize in proportion (Shift frees it), a side to stretch one way, or the knob above to turn it (Shift snaps to 15°). Arrow keys nudge it by 1, or 10 with Shift. **Shape** in the selection row flips, turns by 90° and resizes by a percentage. Moving all of a relative script only moves where it's shown to start, as it plays from wherever the pointer is: **Pin to screen** makes it play there. Joins that would be too fast for the pointer are slowed, and a note says how much time that adds |
 | **Pen** | P | Draw lines or place clicks, with your choice of button. New lines go on the end, or at the playhead (**New lines go**), which moves what follows later |
 | **Line** | L | Drag out a straight line |
 | **Eraser** | E | Rub out lines and clicks. The mouse still crosses the gap, straight and with its button up |
@@ -174,7 +175,7 @@ Trimming the start of a recording that starts from the corner adds travel time, 
 **View → Monitor** shows or hides monitor borders and centres. **Settings → Monitor** chooses a detected, standard or custom one.
 
 - **Screen position scripts** show where they'll play, on all monitors.
-- **Relative scripts** assume a central start. To move it without changing the script, drag the cross with Select, type it under **View**, or slide it on the overlay.
+- **Relative scripts** assume a central start. To move it without changing the script, drag the cross with Select, type it under **View**, or slide it on the overlay. To play it where it's shown, use **Pin to screen** (see [Overlay](#overlay)).
 - **Wayland** doesn't say where monitors are, so only the size is used.
 
 ### Remove jitter
@@ -189,7 +190,9 @@ Press **F8**, or use **On screen** in the Editor, to draw the script over your s
 - **View** shows the lines, and clicks go through to what's underneath.
 - **Edit** puts the editor's tools on screen, in a small toolbar. It takes the mouse, so nothing underneath can be clicked. On Windows, **On screen** and **Hide overlay** in follow-me's window still can; on Linux the overlay covers that window too. **To leave,** press Done, close the toolbar, press F8, or press Esc in follow-me. Each takes the overlay off the screen.
 
-Scripts that start from the cursor appear central: drag empty space in Edit to where they'll start. **Scale** only affects drawing.
+Scripts that start from the cursor appear central: drag empty space in Edit, or select all of it with Box and drag it, to place them. They still play from wherever the pointer is when they start, unless you pin them. **Scale** only affects drawing.
+
+**Pin to screen**, in the overlay's toolbar or the selection row when all of a relative script is selected, makes it play exactly where it's shown, at the scale shown. It becomes a screen position script, and Mouse becomes Absolute when you Save. On Windows it then moves the pointer straight to each position. On Linux, which can't place the pointer, each loop starts from the top-left corner and travels slowly to the start first, as absolute recordings there do. Undo takes back both. Games with a captured cursor need relative scripts, so don't pin those. It isn't offered for math steps (use **Convert to a drawing** first), chains, or with Mouse correction on.
 
 Games must be **borderless windowed**, not exclusive full screen. With a captured cursor, lines show shape, not position. On Wayland the overlay may not cover the screen or stay on top.
 
@@ -204,7 +207,7 @@ Drop a **PNG with a transparent background** on the window, or use **More → Fr
 It opens with **Add press** selected. Or use `follow-me image tree tree.png --hold left --at 0,0`.
 
 ### Hub
-The hub plays a preset from any window when you press a combination: modifiers (Ctrl, Shift, Alt and Win, either side) plus one key or mouse button (Middle, Back or Forward). Press **Hub** or Ctrl+H to open the Hub window. There you can:
+The hub plays a preset from any window when you press a combination: modifiers (Ctrl, Shift, Alt and Win, either side) plus one key or mouse button (Middle, Back or Forward). Press **Hub** or Ctrl+H to open the Hub, a window of its own that you can move anywhere. There you can:
 
 - turn the hub on, and see which follow-me runs it;
 - add combinations: press **Press a combination…**, then choose the preset, **At once** or **After its countdown**, **Not over another** or **Replaces another**, and whether to **Also type it**;
@@ -222,7 +225,7 @@ Warnings and refusals show under each row. **Playback** also has a Hub row with 
 - While recording, combinations do nothing and aren't recorded, though modifiers you were already holding may be.
 - During a run, the trigger key doesn't count as touching your keyboard, but its modifiers do. So keys with no modifiers, such as F13 to F24 or mouse side buttons, suit it best. Mouse software that sends F13 for a side button works, and that key isn't recorded either.
 
-**With the window closed.** `follow-me-gui --background` runs the hub and schedules with no window, and only one runs at a time. A window opened meanwhile shows **Running in the background** with **Stop background**, and then takes the hub over within a second. Closing the window with Keep running ticked starts background mode. **Start the hub when I log in** adds a scheduled task, `follow-me`, that starts it; it replaces one made by `follow-me daemon --install`. `follow-me daemon` also runs the hub.
+**With the window closed.** `follow-me-gui --background` runs the hub and schedules with no window, and only one runs at a time. A window opened meanwhile shows **Running in the background** with **Stop background**, and then takes the hub over within a second. Closing the window with Keep running ticked starts background mode. **Start the hub when I log in** adds a scheduled task, `follow-me`, that starts it when you log in, on battery too; it replaces one made by `follow-me daemon --install`. If Windows won't let follow-me add or remove the task itself, it asks for administrator permission. `follow-me daemon` also runs the hub.
 
 **Where it's kept.** `hub.toml`, beside `config.toml`. Older versions of follow-me never read it.
 ```toml
@@ -238,7 +241,73 @@ enabled = true
 ```
 From the command line: `follow-me hub list`, `add`, `rm`, `check`, `on` and `off` (see [Command line](#command-line)). `add` accepts forms such as `ctrl+alt+1` and `F13`, and `check` exits with 1 if a combination can't be used.
 
-**On Linux,** the Hub window edits combinations, but follow-me doesn't catch them itself. Bind each in your desktop's keyboard shortcut settings to run `follow-me play <preset>`: on KDE Plasma, System Settings → Shortcuts → Custom. Set the preset's countdown to at least 1 s, so the script's first keys don't combine with the modifiers you're still holding. As each `follow-me` that starts asks for your password, so does each press.
+**On Linux,** the Hub window edits combinations, but follow-me doesn't catch them itself, so what's above about pressing one doesn't apply. Bind each in your desktop's shortcut settings instead: see [Linux: play a preset from a keyboard shortcut](#linux-play-a-preset-from-a-keyboard-shortcut).
+
+#### Linux: play a preset from a keyboard shortcut
+The desktop runs `follow-me play <preset>` when you press the keys. Below, the preset is `farm`.
+
+**First, in a terminal:**
+
+1. Find the program's full path, as a shortcut doesn't get your terminal's `PATH`. In the folder you built in:
+   ```sh
+   realpath target/release/follow-me
+   ```
+   If you've put `follow-me` on your `PATH`, `command -v follow-me` gives it instead. Below it's `/home/you/follow-me/target/release/follow-me`.
+2. Check the preset loads. This sends nothing:
+   ```sh
+   /home/you/follow-me/target/release/follow-me play farm --dry-run
+   ```
+3. Run it for real. Your desktop asks for your password, then it plays:
+   ```sh
+   /home/you/follow-me/target/release/follow-me play farm
+   ```
+4. In **Playback**, set the preset's countdown to at least 1 s, so its first keys don't combine with the modifiers you're still holding, and it doesn't stop at once because you're touching the keyboard.
+
+If you set `FOLLOW_ME_HOME`, a shortcut won't have it: use `env FOLLOW_ME_HOME=/your/folder /home/you/follow-me/target/release/follow-me play farm` as the command.
+
+**KDE Plasma 6:**
+
+1. Open System Settings → **Keyboard** → **Shortcuts**.
+2. Press **Add New** at the bottom, then **Command or Script…**.
+3. Enter the command, `/home/you/follow-me/target/release/follow-me play farm`, and a name, then add it.
+4. With the new entry selected, add a shortcut to it and press the keys.
+
+On Plasma 5 it's System Settings → Shortcuts → **Custom Shortcuts**: **Edit** → **New** → **Global Shortcut** → **Command/URL**, then set the keys on **Trigger** and the command on **Action**.
+
+**GNOME:**
+
+1. Open Settings → **Keyboard** → **View and Customise Shortcuts** → **Custom Shortcuts**.
+2. Press **Add Shortcut**, or **+** if you already have some.
+3. Enter a name, such as `follow-me farm`, and the command, `/home/you/follow-me/target/release/follow-me play farm`.
+4. Press **Set Shortcut…**, press the keys, then **Add**.
+
+Or from a terminal. Run it once per shortcut, changing `farm`, the command and the keys; it keeps your other custom shortcuts:
+```sh
+key=org.gnome.settings-daemon.plugins.media-keys
+path=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/follow-me-farm/
+gsettings set $key.custom-keybinding:$path name 'follow-me farm'
+gsettings set $key.custom-keybinding:$path command '/home/you/follow-me/target/release/follow-me play farm'
+gsettings set $key.custom-keybinding:$path binding '<Control><Alt>1'
+old=$(gsettings get $key custom-keybindings)
+case $old in
+  *"'$path'"*) new=$old ;;
+  "@as []") new="['$path']" ;;
+  *) new="${old%]}, '$path']" ;;
+esac
+gsettings set $key custom-keybindings "$new"
+```
+
+**Check it works.** Press the shortcut: the password prompt appears, then the preset plays. Each run adds a line to `runs.log` in the config folder, which the GUI's **Log** doesn't show, as it lists only the GUI's own runs:
+```sh
+tail -n 5 ~/.config/follow-me/runs.log
+```
+If nothing happens and there's no new line, follow-me stopped before playing, and the reason went nowhere. Run the command in a terminal to see it. Without the helper installed, it says `the input helper isn't installed`, and `follow-me doctor` says how to fix it. If the password isn't given, it says `input wasn't approved, or the helper didn't start`.
+
+**Worth knowing:**
+
+- **Every press asks for your password,** as each one starts a new `follow-me`.
+- **Choose keys the desktop doesn't already use,** or it may take them, or refuse to set them. F13 to F24 or mouse side buttons mapped to keys, with no modifiers, suit it best.
+- **Pressing the shortcut again doesn't stop the run:** it starts another `follow-me`. No command stops a run from another shortcut. **F12** still stops it, as does touching the keyboard or mouse if the preset stops on input.
 
 ### Schedules
 Give a preset a cron expression, such as `0 9 * * 1-5` (09:00 on weekdays). Schedules run in `follow-me daemon` (`--install` starts it at login), in background mode (see [Hub](#hub)), or in the GUI if ticked in **Settings** each time it opens. Use only one of these: two can play at the same time.
@@ -260,7 +329,7 @@ Scheduled runs don't start while the screen is locked: they skip, or wait with `
 - **Force-quitting or a power loss** can leave keys held until you press them again.
 - **Windows running as administrator** ignore follow-me unless it's elevated too, and the hub doesn't see combinations pressed in them.
 - **On Linux, absolute (homed) recordings** can't be chained or converted to math.
-- **The hub on Linux** only edits combinations: the desktop's shortcuts catch them.
+- **The hub on Linux** only edits combinations: the desktop's shortcuts catch them (see [Linux: play a preset from a keyboard shortcut](#linux-play-a-preset-from-a-keyboard-shortcut)).
 - **Locking:** runs check the lock every 20 ms, so a character or two can reach the lock screen. On Linux this relies on the desktop telling logind, and over SSH it can't tell.
 
 ## Command line

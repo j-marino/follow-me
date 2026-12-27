@@ -1,10 +1,9 @@
 //! Arrowheads on a script's lines, to show which way the mouse moves.
 //!
-//! An arrowhead belongs to a moment in the script, not to a share of its line.
-//! Once placed, it stays on that point of the line through drawing, bending,
-//! zooming and panning, as placing them afresh each frame makes them jerk along
-//! the line. So a [`Layout`] only ever adds arrowheads where there's room, and
-//! takes away those that zooming out has crowded.
+//! An arrowhead belongs to a moment in the script, not to a share of its line,
+//! and a [`Layout`] only adds them where there's room and thins those that
+//! zooming out has crowded: placing them afresh each frame makes them jerk
+//! along the line.
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
@@ -44,8 +43,7 @@ const BUNCHED_WAY: f32 = 0.9;
 const MARK_RADIUS: f32 = 6.0;
 /// Placing carries on this far off screen, so panning doesn't show it happening.
 const MARGIN: f32 = 150.0;
-/// How far a zoom goes before arrowheads are added or thinned for it, so
-/// scrolling to and fro doesn't blink them.
+/// How far a zoom goes before arrowheads are added or thinned for it.
 const ZOOM_STEP: f64 = 1.15;
 /// Tells apart points at the same microsecond.
 const TIE_US: f64 = 0.001;
@@ -69,7 +67,6 @@ pub struct Arrow {
     /// Unit length, the way the mouse moves.
     pub direction: Vec2,
     length: f32,
-    /// The run it's on.
     pub run: usize,
     /// When the mouse has passed it.
     pub t: u64,
@@ -109,6 +106,16 @@ struct Change {
     edited: bool,
     /// What was already in view, if that's all that's different.
     known: Option<Rect>,
+}
+
+/// The room two arrowheads need between them, which is more when they point
+/// the same way.
+fn gap(a: Vec2, b: Vec2) -> f32 {
+    if a.dot(b) > SAME_WAY {
+        GAP_SAME_WAY
+    } else {
+        GAP
+    }
 }
 
 fn head_length(width: f32) -> f32 {
@@ -320,9 +327,8 @@ impl Layout {
         heads
     }
 
-    /// Drops the arrowheads of movement that's gone, as by Undo or Discard. It
-    /// can't wait until they're next shown: by then a new stroke may have taken
-    /// those moments, and they'd bundle up on it.
+    /// Drops the arrowheads of movement that's gone, as by Undo or Discard, before
+    /// a new stroke can take those moments.
     pub fn forget_beyond(&mut self, end: Option<u64>, points: usize) {
         match end {
             Some(end) if points >= 2 => {
@@ -458,14 +464,10 @@ fn along_stroke(points: &[Pos2], width: f32, shown: &[Arrow]) -> Vec<Arrow> {
                 continue;
             }
             let direction = (front - back).normalized();
-            let taken = shown.iter().chain(&out).any(|other| {
-                let gap = if other.direction.dot(direction) > SAME_WAY {
-                    GAP_SAME_WAY
-                } else {
-                    GAP
-                };
-                (other.centre - centre).length() < gap
-            });
+            let taken = shown
+                .iter()
+                .chain(&out)
+                .any(|other| (other.centre - centre).length() < gap(other.direction, direction));
             if !taken {
                 out.push(Arrow {
                     centre,
@@ -500,7 +502,7 @@ fn exit<'a>(centre: Pos2, points: impl Iterator<Item = &'a Pos2>) -> Option<Pos2
 }
 
 /// The distance to a segment, and how far along it the nearest point is.
-fn nearest(p: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
+pub fn nearest(p: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let ab = b - a;
     let f = if ab.length_sq() > 0.0 {
         ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
@@ -699,14 +701,9 @@ impl Room {
     }
 
     fn crowded(&self, at: Pos2, direction: Vec2) -> bool {
-        self.around(at).flat_map(|s| &s.heads).any(|(other, way)| {
-            let gap = if way.dot(direction) > SAME_WAY {
-                GAP_SAME_WAY
-            } else {
-                GAP
-            };
-            (*other - at).length() < gap * CROWDED
-        })
+        self.around(at)
+            .flat_map(|s| &s.heads)
+            .any(|(other, way)| (*other - at).length() < gap(*way, direction) * CROWDED)
     }
 
     /// The nearest clear, straight place to `middle`, as its moment.

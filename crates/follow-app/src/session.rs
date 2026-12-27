@@ -1,7 +1,5 @@
-//! A recording in progress. Writes to a temporary file, so cancelling or
-//! crashing never damages the existing recording.
-//!
-//! Nothing is written until the screen is known to have been unlocked when it
+//! A recording in progress, in a temporary file until it's saved. Events are
+//! held back until the screen is known to have been unlocked when they
 //! happened, or the password typed to unlock would be saved.
 
 use crate::runner::{LOCK_POLL, UNKNOWN_POLL};
@@ -18,14 +16,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-/// How far behind an "unlocked" answer events are written. Lock screens appear
-/// a moment before they say so, and the keys that lock the screen come just
-/// before that, so shouldn't be replayed.
+/// Lock screens appear a moment before they say so, and the keys that lock the
+/// screen come just before that.
 const HOLD_BACK_US: u64 = 1_000_000;
 /// With longer between answers, the screen could have locked and unlocked unseen.
 const MAX_GAP_US: u64 = 2_000_000;
 
-/// Why a recording ended by itself.
 pub const CUT_SHORT: &str =
     "stopped as the screen locked or couldn't be checked, leaving out the end";
 pub const LOCK_UNKNOWN: &str = "warning: can't tell when the screen locks here, so stop recording before you lock it, or your password will be recorded";
@@ -39,18 +35,15 @@ pub struct RecordSession {
     lock_state: fn() -> LockState,
 }
 
-/// A finished recording.
 #[derive(Debug)]
 pub struct Saved {
     pub count: u64,
-    /// Whether it ended by itself, for [`CUT_SHORT`].
+    /// Ended by itself: [`CUT_SHORT`].
     pub cut_short: bool,
 }
 
-/// Holds events back until they're known to be from an unlocked screen.
 struct LockGuard {
     waiting: VecDeque<(u64, TimedEvent)>,
-    /// Whether this system can say. If it never has, only "locked" stops it.
     can_tell: bool,
     checked_us: u64,
     stopped: bool,
@@ -99,8 +92,7 @@ impl LockGuard {
     }
 }
 
-/// Asks on its own thread, as asking can be slow and mustn't hold up hotkeys.
-/// It ends when the receiver is dropped.
+/// On its own thread, as asking can be slow and mustn't hold up hotkeys.
 fn watch(lock_state: fn() -> LockState, can_tell: bool) -> Receiver<(u64, LockState)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -132,8 +124,8 @@ impl RecordSession {
         if state == LockState::Locked {
             bail!("the screen is locked, or another user is using it");
         }
-        // Wayland can't report pointer position, so absolute mode starts both
-        // recording and replay from a known corner.
+        // Linux can't read the pointer position, so absolute mode starts from a
+        // known corner.
         let homed =
             preset.mouse_mode == MouseMode::Absolute && !follow_backend::supports_absolute();
         if homed {
@@ -165,7 +157,7 @@ impl RecordSession {
         }
     }
 
-    /// Writes what's safe to. True means it has stopped and is to be finished.
+    /// True means it has stopped and is to be finished.
     pub fn poll(&mut self) -> Result<bool> {
         while let Ok((at, state)) = self.checks.try_recv() {
             for event in self.lock.checked(at, state, HOLD_BACK_US) {

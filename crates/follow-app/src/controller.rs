@@ -1,7 +1,7 @@
 //! The long-running state machine behind the daemon and the GUI: global
 //! hotkeys, one run or recording at a time, and schedules.
 
-use crate::runner::{RunHandle, RunRequest, RunStatus};
+use crate::runner::{RunHandle, RunStatus};
 use crate::session::{RecordSession, CUT_SHORT, LOCK_UNKNOWN};
 use crate::{log_line, log_report, request_for};
 use anyhow::{Context, Result};
@@ -26,7 +26,6 @@ const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 /// How long a combination may stay held before its run is given up.
 const HUB_RELEASE_WAIT: Duration = Duration::from_secs(5);
 
-/// What the controller is doing right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activity {
     Idle,
@@ -35,7 +34,6 @@ pub enum Activity {
     Recording { name: String, events: u64 },
 }
 
-/// Lets tests run without real input devices.
 pub type InjectorFactory = fn() -> Result<Box<dyn Injector>>;
 pub type LockCheck = fn() -> LockState;
 
@@ -54,15 +52,12 @@ struct HubWait {
     give_up: Instant,
 }
 
-/// Where the hub stands, for showing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HubState {
     Off,
-    /// Matching here.
     On,
     /// Another follow-me (background mode) has it.
     Elsewhere,
-    /// This system doesn't match combinations itself.
     Unsupported,
 }
 
@@ -79,28 +74,22 @@ pub struct Controller {
     last_save: Instant,
     capture_lost: bool,
     overlay_presses: u64,
-    /// Countdown when the record hotkey is pressed.
     record_countdown: Duration,
-    /// The next key pressed is wanted as a new hotkey, not acted on.
     listening: bool,
     heard: Option<Key>,
     make_injector: InjectorFactory,
     lock_state: LockCheck,
-    /// What capture was last told it's needed for.
     told: Option<(follow_backend::CaptureMode, Hotkeys)>,
     held_keys: BTreeSet<Key>,
     held_buttons: Vec<MouseButton>,
     hub: Hub,
     /// `hub.toml`'s modified time when it was read.
     hub_read: Option<std::time::SystemTime>,
-    /// Whether this process should take the hub when it can.
     hub_wanted: bool,
     hub_owner: bool,
-    /// What the backend was last given.
     hub_told: Option<Vec<Entry>>,
     hub_skipped: Vec<String>,
     hub_wait: Option<HubWait>,
-    /// Listening for a combination: tracks modifiers until a trigger.
     combo_listener: Option<Matcher>,
     heard_combo: Option<Combo>,
     last_hub_check: Option<Instant>,
@@ -185,7 +174,6 @@ impl Controller {
         }
     }
 
-    /// Mappings that are left out, and why.
     pub fn hub_skipped(&self) -> &[String] {
         &self.hub_skipped
     }
@@ -227,8 +215,6 @@ impl Controller {
         self.tell_hub();
     }
 
-    /// Gives the backend what to match: nothing while listening for a key or
-    /// combination, or when this process doesn't own the hub.
     fn tell_hub(&mut self) {
         let store = &self.store;
         let (table, skipped) = self
@@ -290,7 +276,6 @@ impl Controller {
         }
     }
 
-    /// A mapping's trigger was pressed.
     fn hub_pressed(&mut self, id: u16) {
         let Some(mapping) = self.hub.mappings.get(usize::from(id)).cloned() else {
             return;
@@ -342,7 +327,6 @@ impl Controller {
         });
     }
 
-    /// Starts a waiting combination's run once everything's let go.
     fn tick_hub_wait(&mut self) {
         let Some(wait) = &self.hub_wait else {
             return;
@@ -381,8 +365,8 @@ impl Controller {
         self.start_run_with(&wait.preset, false, countdown, " (hub)");
     }
 
-    /// Keeps capture to what's needed: on Linux the input helper passes on no
-    /// more, so typing isn't seen except while recording.
+    /// On Linux the helper passes on no more than this
+    /// (`typing_is_only_seen_while_recording_or_choosing_a_key`).
     fn tell_capture(&mut self) {
         use follow_backend::CaptureMode;
         let mode = if self.listening || self.combo_listener.is_some() {
@@ -426,7 +410,6 @@ impl Controller {
         self.record_countdown
     }
 
-    /// Treats the next key pressed as a new hotkey choice.
     pub fn listen_for_key(&mut self) {
         self.listening = true;
         self.heard = None;
@@ -438,12 +421,10 @@ impl Controller {
         self.tell_hub();
     }
 
-    /// The key chosen after [`Self::listen_for_key`].
     pub fn take_heard_key(&mut self) -> Option<Key> {
         self.heard.take()
     }
 
-    /// How many times the overlay hotkey has been pressed, at any time.
     pub fn overlay_presses(&self) -> u64 {
         self.overlay_presses
     }
@@ -455,8 +436,7 @@ impl Controller {
             || self.hub_wait.is_some()
     }
 
-    /// Starts following schedules, reading them fresh from the presets. Returns
-    /// what was scheduled, for display.
+    /// Reads schedules fresh from the presets. Returns what was scheduled.
     pub fn enable_schedules(&mut self) -> Result<Vec<String>> {
         let mut items = Vec::new();
         for name in self.store.list()? {
@@ -466,7 +446,6 @@ impl Controller {
                         items.push((name, schedule));
                     }
                 }
-                // One bad preset must not stop every other schedule.
                 Err(e) => log_line(&self.store, &format!("{name}: ignored: {e:#}")),
             }
         }
@@ -510,12 +489,6 @@ impl Controller {
         Activity::Idle
     }
 
-    fn spawn(&self, request: RunRequest) -> RunHandle {
-        let make_injector = self.make_injector;
-        let lock_state = self.lock_state;
-        RunHandle::spawn(request, make_injector, lock_state)
-    }
-
     pub fn start_run(&mut self, name: &str, scheduled: bool) -> bool {
         let origin = if scheduled { " (schedule)" } else { "" };
         self.start_run_with(name, scheduled, None, origin)
@@ -537,10 +510,9 @@ impl Controller {
                     request.start_delay_secs = secs;
                 }
                 log_line(&self.store, &format!("{name}: started{origin}"));
-                let handle = self.spawn(request);
                 self.run = Some(ActiveRun {
                     name: name.to_string(),
-                    handle,
+                    handle: RunHandle::spawn(request, self.make_injector, self.lock_state),
                 });
                 true
             }
@@ -615,7 +587,7 @@ impl Controller {
         if let Some((name, session)) = self.recording.take() {
             match session.finish() {
                 Ok(saved) => {
-                    // One line, as the GUI shows only the last.
+                    // One line: the GUI shows only the last.
                     let why = if saved.cut_short {
                         format!(", {CUT_SHORT}")
                     } else {
@@ -652,7 +624,6 @@ impl Controller {
             return;
         }
         if let Some(id) = captured.hub {
-            // The hub's alone: never recorded, never the user taking over.
             if matches!(
                 captured.event,
                 InputEvent::Key { down: true, .. } | InputEvent::Button { down: true, .. }
@@ -748,10 +719,8 @@ impl Controller {
     }
 
     fn reap_run(&mut self) {
-        if self.run.as_ref().is_some_and(|r| r.handle.is_finished()) {
-            if let Some(run) = self.run.take() {
-                log_report(&self.store, &run.name, run.handle.finish());
-            }
+        if let Some(run) = self.run.take_if(|r| r.handle.is_finished()) {
+            log_report(&self.store, &run.name, run.handle.finish());
         }
     }
 
@@ -789,7 +758,10 @@ impl Controller {
         }
         if save_now || self.last_save.elapsed() >= STATE_SAVE_INTERVAL {
             self.last_save = Instant::now();
-            let _ = fs::write(self.store.root().join(STATE_FILE), now.to_rfc3339());
+            let _ = follow_core::templates::replace_file(
+                &self.store.root().join(STATE_FILE),
+                now.to_rfc3339().as_bytes(),
+            );
         }
     }
 
@@ -800,7 +772,6 @@ impl Controller {
         match self.rx.recv_timeout(wait) {
             Ok(event) => {
                 self.on_event(&event);
-                // Drain whatever else has arrived.
                 while let Ok(event) = self.rx.try_recv() {
                     self.on_event(&event);
                 }
@@ -824,14 +795,8 @@ impl Controller {
         self.reap_run();
         self.tick_hub_wait();
         self.watch_recording();
-        if self
-            .pending_record
-            .as_ref()
-            .is_some_and(|(_, at)| Instant::now() >= *at)
-        {
-            if let Some((name, _)) = self.pending_record.take() {
-                self.begin_recording(&name);
-            }
+        if let Some((name, _)) = self.pending_record.take_if(|(_, at)| Instant::now() >= *at) {
+            self.begin_recording(&name);
         }
         self.tick_schedules();
         if self.hub_wanted {
@@ -840,7 +805,6 @@ impl Controller {
         self.tell_capture();
     }
 
-    /// Stops everything and waits for it, for a clean exit.
     pub fn shutdown(&mut self) {
         self.cancel_recording();
         if let Some(run) = self.run.take() {
@@ -851,6 +815,8 @@ impl Controller {
 }
 
 #[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use follow_core::player::LogInjector;
@@ -910,6 +876,61 @@ mod tests {
                 self.c.poll(Duration::from_millis(2));
             }
         }
+    }
+
+    #[test]
+    fn one_bad_preset_doesnt_stop_the_other_schedules() {
+        let mut r = rig();
+        let scheduled = Preset {
+            schedule: Some(follow_core::preset::ScheduleConfig {
+                cron: "0 9 * * *".into(),
+                on_missed: Default::default(),
+                on_locked: Default::default(),
+            }),
+            ..Preset::default()
+        };
+        r.c.store().save("good", &scheduled).unwrap();
+        r.c.store().save("bad", &Preset::default()).unwrap();
+        let bad = r.c.store().dir("bad").unwrap().join("preset.toml");
+        fs::write(bad, "nonsense = [").unwrap();
+        let summary = r.c.enable_schedules().unwrap();
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert!(summary[0].starts_with("good: next at"), "{summary:?}");
+    }
+
+    #[test]
+    fn typing_is_only_seen_while_recording_or_choosing_a_key() {
+        use follow_backend::CaptureMode;
+        let mut r = rig();
+        let told = |r: &Rig| r.c.told.map(|(mode, _)| mode);
+        r.c.poll(Duration::from_millis(1));
+        assert_eq!(told(&r), Some(CaptureMode::Idle));
+        r.c.listen_for_key();
+        r.c.poll(Duration::from_millis(1));
+        assert_eq!(told(&r), Some(CaptureMode::ChooseKey));
+        r.c.stop_listening();
+        r.tap("F9");
+        assert_eq!(told(&r), Some(CaptureMode::Record));
+        r.tap("F12");
+        assert_eq!(told(&r), Some(CaptureMode::Idle));
+        r.c.store()
+            .save(
+                "hold",
+                &Preset {
+                    start_delay_secs: 0,
+                    steps: vec![follow_core::math::Step::Hold {
+                        keys: vec![k("KeyW")],
+                        buttons: Vec::new(),
+                        duration: "600s".into(),
+                    }],
+                    ..Preset::default()
+                },
+            )
+            .unwrap();
+        assert!(r.c.start_run("hold", false));
+        r.c.poll(Duration::from_millis(1));
+        assert_eq!(told(&r), Some(CaptureMode::Play));
+        r.c.shutdown();
     }
 
     #[test]
@@ -1120,6 +1141,72 @@ mod tests {
             r.c.poll(Duration::from_millis(2));
         }
         assert!(!r.c.start_run("p", false));
+    }
+
+    /// What the logging injector below was sent, by every run in this test.
+    static SENT: std::sync::Mutex<Vec<InputEvent>> = std::sync::Mutex::new(Vec::new());
+
+    struct Logging;
+    impl Injector for Logging {
+        fn inject(&mut self, event: &InputEvent) -> Result<()> {
+            SENT.lock().unwrap().push(*event);
+            Ok(())
+        }
+        fn home(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn supports_absolute(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn every_way_a_run_ends_lets_go_of_what_it_holds() {
+        let w = |down| InputEvent::Key {
+            key: k("KeyW"),
+            down,
+        };
+        type Exit = fn(&mut Rig);
+        let exits: [(&str, Exit); 3] = [
+            ("the panic key", |r| r.tap("F12")),
+            ("shutting down", |r| r.c.shutdown()),
+            ("losing capture", |r| {
+                let (tx, _) = std::sync::mpsc::channel();
+                drop(std::mem::replace(&mut r.tx, tx));
+                r.c.poll(Duration::from_millis(1));
+            }),
+        ];
+        for (how, exit) in exits {
+            let mut r = rig();
+            r.c.make_injector = || Ok(Box::new(Logging));
+            r.c.store()
+                .save(
+                    "hold",
+                    &Preset {
+                        start_delay_secs: 0,
+                        steps: vec![follow_core::math::Step::Hold {
+                            keys: vec![k("KeyW")],
+                            buttons: Vec::new(),
+                            duration: "600s".into(),
+                        }],
+                        ..Preset::default()
+                    },
+                )
+                .unwrap();
+            SENT.lock().unwrap().clear();
+            assert!(r.c.start_run("hold", false), "{how}");
+            let begin = Instant::now();
+            while !SENT.lock().unwrap().contains(&w(true)) {
+                assert!(
+                    begin.elapsed() < Duration::from_secs(5),
+                    "{how}: never pressed"
+                );
+                r.c.poll(Duration::from_millis(2));
+            }
+            exit(&mut r);
+            r.wait_idle();
+            assert_eq!(SENT.lock().unwrap().last(), Some(&w(false)), "{how}");
+        }
     }
 
     /// Presets that wait, with a 30 s countdown the hub skips, and a hub.

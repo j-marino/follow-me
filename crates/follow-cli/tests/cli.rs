@@ -1,4 +1,6 @@
 //! Runs the real binary against a temporary config directory.
+// Tests set up files directly; only saves need to be atomic.
+#![allow(clippy::disallowed_methods)]
 
 use std::fs;
 use std::path::Path;
@@ -146,6 +148,30 @@ fn helpful_errors_and_bad_names() {
     if cfg!(target_os = "linux") {
         assert!(stderr(&abs).contains("re-record"), "{}", stderr(&abs));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn play_refuses_to_run_without_input_capture() {
+    use std::os::unix::fs::MetadataExt;
+    if fs::metadata("/proc/self").unwrap().uid() == 0 {
+        eprintln!("as root, capture reads devices directly; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    preset(tmp.path(), "tabs");
+    let out = Command::new(env!("CARGO_BIN_EXE_follow-me"))
+        .env("FOLLOW_ME_HOME", tmp.path())
+        .env("FOLLOW_ME_INPUT_HELPER", tmp.path().join("no-helper-here"))
+        .args(["play", "tabs"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("input capture is needed for hotkeys and the panic stop"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -296,4 +322,167 @@ fn a_trim_that_changes_nothing_keeps_the_backup() {
     assert!(again.status.success(), "{}", stderr(&again));
     let backup = tmp.path().join("presets/tabs/recording.jsonl.bak");
     assert_eq!(fs::read_to_string(backup).unwrap(), TAB_MACRO);
+}
+
+/// The README's command list, as `(subcommand path, flags)` for each form.
+fn readme_commands() -> Vec<(Vec<String>, Vec<String>)> {
+    let readme =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+    let block = readme
+        .replace("\r\n", "\n")
+        .split("## Command line\n```\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap()
+        .to_string();
+    let mut forms = Vec::new();
+    for line in block.lines() {
+        let line = line.strip_prefix("follow-me ").unwrap();
+        // What follows a wide gap is a description.
+        let line = line.split("   ").next().unwrap();
+        // Alternatives, but not those inside brackets.
+        let (mut segments, mut depth, mut start) = (Vec::new(), 0, 0);
+        for (i, c) in line.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                '|' if depth == 0 && line[..i].ends_with(' ') => {
+                    segments.push(line[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        segments.push(line[start..].trim());
+        let mut parent: Option<Vec<String>> = None;
+        for segment in segments {
+            let words: Vec<&str> = segment.split_whitespace().collect();
+            let named: Vec<String> = words
+                .iter()
+                .take_while(|w| !w.starts_with(['<', '[', '-']))
+                .map(|w| w.to_string())
+                .collect();
+            let path = match &parent {
+                None => named,
+                Some(first) if named.is_empty() => first.clone(),
+                Some(first) => [&first[..first.len() - 1], &named[..]].concat(),
+            };
+            let flags = words
+                .iter()
+                .map(|w| w.trim_start_matches('['))
+                .filter(|w| w.starts_with('-') && w.len() > 1)
+                .map(|w| w.trim_end_matches(']').to_string())
+                .collect();
+            parent.get_or_insert_with(|| path.clone());
+            forms.push((path, flags));
+        }
+    }
+    forms
+}
+
+#[test]
+fn the_readme_command_list_matches_the_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    let help = |path: &[String]| {
+        let mut args: Vec<&str> = path.iter().map(String::as_str).collect();
+        args.push("--help");
+        let out = run(tmp.path(), &args);
+        assert!(
+            out.status.success(),
+            "follow-me {}: {}",
+            path.join(" "),
+            stderr(&out)
+        );
+        stdout(&out)
+    };
+    let forms = readme_commands();
+    assert!(forms.len() > 30, "{forms:?}");
+    for (path, flags) in &forms {
+        let text = help(path);
+        for flag in flags {
+            assert!(
+                text.contains(&format!("{flag} ")) || text.contains(&format!("{flag},")),
+                "follow-me {} has no {flag}",
+                path.join(" ")
+            );
+        }
+    }
+    // And every command is in the README.
+    for parent in [
+        vec![],
+        vec!["templates".to_string()],
+        vec!["hub".to_string()],
+    ] {
+        let text = help(&parent);
+        let commands = text
+            .split("Commands:\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        for line in commands.lines() {
+            let name = line.split_whitespace().next().unwrap();
+            if name == "help" {
+                continue;
+            }
+            let path = [&parent[..], &[name.to_string()]].concat();
+            assert!(
+                forms.iter().any(|(p, _)| p.starts_with(&path)),
+                "the README doesn't list follow-me {}",
+                path.join(" ")
+            );
+        }
+    }
+}
+
+#[test]
+fn hub_commands_edit_hub_toml_and_check_says_what_cant_be_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    preset(tmp.path(), "tabs");
+    let hub = || fs::read_to_string(tmp.path().join("hub.toml")).unwrap_or_default();
+
+    let add = run(
+        tmp.path(),
+        &["hub", "add", "ctrl+alt+1", "tabs", "--replace"],
+    );
+    assert!(add.status.success(), "{}", stderr(&add));
+    assert!(stdout(&add).contains("plays tabs"), "{}", stdout(&add));
+    assert!(
+        stdout(&add).contains("`follow-me hub on`"),
+        "the hub starts off"
+    );
+    assert!(hub().contains("tabs"), "{}", hub());
+
+    let missing = run(tmp.path(), &["hub", "add", "F13", "nope"]);
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("no preset named"));
+
+    assert!(run(tmp.path(), &["hub", "on"]).status.success());
+    let list = stdout(&run(tmp.path(), &["hub", "list"]));
+    assert!(list.starts_with("hub on\n"), "{list}");
+    assert!(list.contains("-> tabs"), "{list}");
+    assert!(run(tmp.path(), &["hub", "check"]).status.success());
+
+    // A mapping whose preset has gone can't be used: exit 1.
+    fs::remove_dir_all(tmp.path().join("presets/tabs")).unwrap();
+    let check = run(tmp.path(), &["hub", "check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(
+        stdout(&check).contains("can't be used"),
+        "{}",
+        stdout(&check)
+    );
+
+    assert!(run(tmp.path(), &["hub", "rm", "Ctrl+Alt+1"])
+        .status
+        .success());
+    assert!(!run(tmp.path(), &["hub", "rm", "Ctrl+Alt+1"])
+        .status
+        .success());
+    assert!(run(tmp.path(), &["hub", "check"]).status.success());
+    assert!(run(tmp.path(), &["hub", "off"]).status.success());
+    assert!(stdout(&run(tmp.path(), &["hub", "list"])).starts_with("hub off\n"));
 }

@@ -2,10 +2,12 @@
 //! the mouse moves, and a row for each key and button.
 //!
 //! It only knows times and pixels. What a drag does to the script is the
-//! editor's, in amend_view.rs.
+//! editor's, in amend_view/timeline.rs.
 
 use crate::theme;
-use eframe::egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Ui};
+use eframe::egui::{
+    emath::GuiRounding, Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, Ui,
+};
 use follow_core::amend::{Input, PathPoint, Press};
 use follow_core::event::InputEvent;
 use follow_core::recording::Recording;
@@ -21,7 +23,6 @@ const RANGE: f32 = 12.0;
 const MOTION: f32 = 12.0;
 const THUMB: f32 = 5.0;
 const HANDLE_GRAB_PX: f32 = 8.0;
-/// How far each side of a press's end can be grabbed.
 const EDGE_GRAB_PX: f32 = 5.0;
 const SNAP_PX: f64 = 6.0;
 const MAX_ROWS: usize = 8;
@@ -40,7 +41,7 @@ pub const TRIM: Color32 = Color32::from_rgb(230, 120, 60);
 pub struct Row {
     pub input: Input,
     label: String,
-    /// By time. One input's presses never overlap.
+    /// By time, not overlapping.
     pub presses: Vec<Press>,
 }
 
@@ -77,8 +78,12 @@ impl Lanes {
             .filter(|e| matches!(e.event, InputEvent::Wheel { .. }) && !e.event.is_end_marker())
             .map(|e| e.t)
             .collect();
+        let rows: Vec<Row> = rows.into_values().collect();
+        debug_assert!(rows
+            .iter()
+            .all(|row| row.presses.windows(2).all(|w| w[0].up_t <= w[1].down_t)));
         Lanes {
-            rows: rows.into_values().collect(),
+            rows,
             moves,
             wheels,
         }
@@ -113,7 +118,6 @@ pub enum Side {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    /// Anywhere that sets the playhead.
     Time,
     Trim(Side),
     /// One end of a row's nth press.
@@ -122,7 +126,7 @@ pub enum Hit {
         nth: usize,
         down: bool,
     },
-    /// A press's middle, which is never dragged, so that a slip can't move it.
+    /// A press's middle, which selects it.
     Press {
         row: usize,
         nth: usize,
@@ -131,18 +135,14 @@ pub enum Hit {
     Nothing,
 }
 
-/// What's shown of the script, apart from the script.
 pub struct Show {
     pub duration: u64,
     pub playhead: u64,
-    /// The row and press that's selected.
     pub selected: Option<(Input, usize)>,
     /// What a trim under way would keep.
     pub kept: Option<Range<i64>>,
     pub can_trim: bool,
-    /// What's selected, shaded.
     pub selection: Vec<Range<u64>>,
-    /// Where it's been split, which only divides it up for choosing.
     pub splits: Vec<u64>,
 }
 
@@ -201,8 +201,7 @@ impl Geometry {
     }
 }
 
-/// The bar's zoom and scroll. Only zoom, Fit and panning change them: a scale
-/// that followed the thing being dragged would run away from the pointer.
+/// The bar's zoom and scroll, which only zoom, Fit and panning change.
 pub struct Bar {
     /// The time at the left edge. It's negative where a trim has left room to
     /// drag back out into.
@@ -233,7 +232,6 @@ impl Bar {
         self.start <= 0 && self.start.saturating_add(self.span as i64) >= duration as i64
     }
 
-    /// Gives an empty bar the first length it gets.
     pub fn begin(&mut self, duration: u64) {
         if self.span == 0 {
             self.fit(duration);
@@ -331,7 +329,6 @@ impl Bar {
         self.start != before
     }
 
-    /// Puts a thumb's middle under the pointer.
     pub fn thumb_to(&mut self, g: &Geometry, x: f32, duration: u64) {
         let middle = f64::from(x - g.area.left()) / g.width() * duration as f64;
         let start = (middle - self.span() / 2.0) as i64;
@@ -346,7 +343,6 @@ impl Bar {
         }
     }
 
-    /// `t`, or the nearest target if one is close enough.
     pub fn snapped(&self, g: &Geometry, t: i64, targets: &[u64]) -> i64 {
         if !self.snap {
             return t;
@@ -604,7 +600,9 @@ impl Bar {
         }
     }
 
-    /// One line a pixel at most, however many there are.
+    /// One line a pixel at most, however many there are. They go in one mesh,
+    /// with the lines in neighbouring columns joined, as a long recording has a
+    /// line in most of them.
     fn ticks(
         &self,
         painter: &eframe::egui::Painter,
@@ -613,6 +611,28 @@ impl Bar {
         (top, bottom): (f32, f32),
         colour: Color32,
     ) {
+        // Where egui would draw each as a line a point wide.
+        let stroke = Stroke::new(1.0_f32, colour);
+        let ppp = painter.pixels_per_point();
+        let quarter = 0.25 / ppp;
+        let (top, bottom) = (
+            (top + quarter).round_to_pixel_center(ppp) - 0.5 / ppp,
+            (bottom - quarter).round_to_pixel_center(ppp) + 0.5 / ppp,
+        );
+        let mut mesh = Mesh::default();
+        let mut add = |columns: &Range<f64>| {
+            let centre = |column: f64| {
+                let mut x = g.area.left() + column as f32;
+                stroke.round_center_to_pixel(ppp, &mut x);
+                x
+            };
+            let (from, to) = (centre(columns.start), centre(columns.end - 1.0));
+            mesh.add_colored_rect(
+                Rect::from_x_y_ranges(from - 0.5..=to + 0.5, top..=bottom),
+                colour,
+            );
+        };
+        let mut run: Option<Range<f64>> = None;
         let per_px = self.us_per_px(g);
         let mut at = times.partition_point(|&t| (t as i64) < self.start);
         while let Some(&t) = times.get(at) {
@@ -620,13 +640,23 @@ impl Bar {
             if column > g.width() + f64::from(END_ROOM) {
                 break;
             }
-            let x = g.area.left() + column as f32;
-            painter.line_segment(
-                [Pos2::new(x, top), Pos2::new(x, bottom)],
-                Stroke::new(1.0_f32, colour),
-            );
+            match &mut run {
+                Some(r) if r.end == column => r.end = column + 1.0,
+                _ => {
+                    if let Some(r) = run.take() {
+                        add(&r);
+                    }
+                    run = Some(column..column + 1.0);
+                }
+            }
             let next = self.start as f64 + (column + 1.0) * per_px;
-            at += times[at..].partition_point(|&t| (t as f64) < next).max(1);
+            at += after(&times[at..], next).max(1);
+        }
+        if let Some(r) = run {
+            add(&r);
+        }
+        if !mesh.is_empty() {
+            painter.add(Shape::mesh(mesh));
         }
     }
 
@@ -669,6 +699,20 @@ pub struct Colours {
     pub press: Color32,
     pub selected: Color32,
     pub playhead: Color32,
+}
+
+/// How many of sorted `times` are before `next`. Galloping from the start, as
+/// that's usually near: a search of all that follows would reach all over it,
+/// once for each pixel.
+fn after(times: &[u64], next: f64) -> usize {
+    let before = |t: &u64| (*t as f64) < next;
+    let mut step = 1;
+    while step < times.len() && before(&times[step]) {
+        step *= 2;
+    }
+    let from = step / 2;
+    let to = (step + 1).min(times.len());
+    from + times[from..to].partition_point(before)
 }
 
 /// A round interval giving around `marks` of them across `seconds`.
@@ -794,6 +838,47 @@ mod tests {
         assert_eq!(bar.first_row, 12);
         bar.scroll_rows(14, -100);
         assert_eq!(bar.first_row, 0);
+    }
+
+    #[test]
+    fn snap_targets_are_in_order_once_each_and_skip_what_is_dragged() {
+        let mut lanes = lanes(vec![press(100, 300), press(300, 500)]);
+        // Two bursts of motion with a stop between.
+        lanes.moves = vec![50, 60, 70, 70 + STILL_US + 1, 70 + STILL_US + 10];
+        let targets = lanes.targets(200, 1_000_000, Some(300));
+        let expected = [
+            0,
+            50,
+            70,
+            100,
+            200,
+            500,
+            70 + STILL_US + 1,
+            70 + STILL_US + 10,
+        ];
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        expected.push(1_000_000);
+        assert_eq!(targets, expected);
+    }
+
+    #[test]
+    fn galloping_finds_what_a_search_does() {
+        let times: Vec<u64> = [0, 0, 3, 5, 5, 5, 9, 20, 21, 40, 41, 100]
+            .into_iter()
+            .collect();
+        for from in 0..times.len() {
+            for next in -1..110 {
+                let next = f64::from(next) + 0.5 * f64::from(next % 2);
+                let rest = &times[from..];
+                assert_eq!(
+                    after(rest, next),
+                    rest.partition_point(|&t| (t as f64) < next),
+                    "{from} {next}"
+                );
+            }
+        }
+        assert_eq!(after(&[], 5.0), 0);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The `recording.jsonl` format: one header line, then one event per line.
 
-use crate::event::{InputEvent, TimedEvent};
+use crate::event::{InputEvent, MouseButton, TimedEvent};
+use crate::keys::Key;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -35,8 +36,7 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Parses a recording. A cut-off final line, as left by a crash while
-    /// recording, is dropped; any other bad line is an error.
+    /// A cut-off final line, as a crash while recording leaves, is dropped.
     pub fn parse(text: &str) -> Result<Recording> {
         let ends_cleanly = text.ends_with('\n');
         let lines: Vec<&str> = text.lines().collect();
@@ -55,7 +55,7 @@ impl Recording {
             if line.trim().is_empty() {
                 continue;
             }
-            let event: TimedEvent = match serde_json::from_str(line) {
+            let event: TimedEvent = match parse_event(line) {
                 Ok(e) => e,
                 Err(_) if !ends_cleanly && i + 1 == lines.len() => break,
                 Err(e) => bail!("line {}: {e}", i + 1),
@@ -135,9 +135,8 @@ impl Recording {
 
         let mut kept: Vec<TimedEvent> = self.events[first..past].to_vec();
         let mut kept_from: Vec<usize> = (first..past).collect();
-        // Let go exactly at the new start: neither pressed nor released, or it
-        // would become a click. But not if something was pressed or scrolled
-        // first in that microsecond, as it was held for that: Ctrl+T stays one.
+        // Let go exactly at the new start: neither pressed nor released, unless
+        // it was held for a press or scroll first in that microsecond.
         let used = kept
             .iter()
             .position(|e| {
@@ -162,8 +161,7 @@ impl Recording {
             kept_from.remove(i);
         }
 
-        // Skipped relative motion is just turning, so isn't replayed unless
-        // something has to travel there.
+        // Skipped relative motion is only replayed where `lead` travels there.
         let mut events = lead.to_vec();
         let lead_us = lead.last().map_or(0, |e| e.t);
         if let (Some(arrives), Some(last)) = (events.len().checked_sub(1), last_rel) {
@@ -198,14 +196,12 @@ impl Recording {
             for e in &events {
                 track(&mut held, e.event);
             }
-            // In reverse, so modifiers come up last.
             events.extend(held.into_iter().rev().map(|down| TimedEvent {
                 t: length,
                 event: released(down),
             }));
         }
-        // Movement can't hold a new end, as a mouse mode may drop it. An end that
-        // was already the script's plays for as long as it did.
+        // Movement can't hold a new end, as a mouse mode may drop it.
         if events
             .last()
             .is_none_or(|e| e.t < length || (!to_end && e.event.is_motion()))
@@ -220,6 +216,131 @@ impl Recording {
             events,
         };
         (out, moved)
+    }
+}
+
+/// One event line. serde reads a flattened, tagged enum by buffering each line
+/// into a tree first, which makes a long recording slow to open, so lines as
+/// this program writes them are read directly. Anything else goes to serde,
+/// which reads those lines the same: `fast_lines_read_as_serde_reads_them`.
+fn parse_event(line: &str) -> serde_json::Result<TimedEvent> {
+    match fast_event(line) {
+        Some(e) => Ok(e),
+        None => serde_json::from_str(line),
+    }
+}
+
+/// `{"t":…,"e":…,…}` with the fields in the order they're written, and no
+/// spaces, escapes or leading zeros.
+fn fast_event(line: &str) -> Option<TimedEvent> {
+    let mut c = Cursor(line.as_bytes());
+    c.eat(b"{\"t\":")?;
+    let t = c.digits()?;
+    c.eat(b",\"e\":\"")?;
+    let event = if c.eat(b"move_rel\",\"dx\":").is_some() {
+        let (dx, dy) = c.pair(b",\"dy\":")?;
+        InputEvent::MoveRel { dx, dy }
+    } else if c.eat(b"key\",\"key\":\"").is_some() {
+        let name = c.plain_string()?;
+        let key = match name.strip_prefix("hid:") {
+            Some(code) => Key(code.parse().ok()?),
+            None => Key::from_name(name)?,
+        };
+        InputEvent::Key {
+            key,
+            down: c.down()?,
+        }
+    } else if c.eat(b"button\",\"button\":\"").is_some() {
+        let button = match c.plain_string()? {
+            "left" => MouseButton::Left,
+            "right" => MouseButton::Right,
+            "middle" => MouseButton::Middle,
+            "back" => MouseButton::Back,
+            "forward" => MouseButton::Forward,
+            _ => return None,
+        };
+        InputEvent::Button {
+            button,
+            down: c.down()?,
+        }
+    } else if c.eat(b"move_abs\",\"x\":").is_some() {
+        let (x, y) = c.pair(b",\"y\":")?;
+        InputEvent::MoveAbs { x, y }
+    } else if c.eat(b"wheel\",\"dx\":").is_some() {
+        let (dx, dy) = c.pair(b",\"dy\":")?;
+        InputEvent::Wheel { dx, dy }
+    } else {
+        return None;
+    };
+    c.eat(b"}")?;
+    c.0.is_empty().then_some(TimedEvent { t, event })
+}
+
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn eat(&mut self, what: &[u8]) -> Option<()> {
+        self.0 = self.0.strip_prefix(what)?;
+        Some(())
+    }
+
+    /// A whole number with no sign, as JSON writes it.
+    fn digits(&mut self) -> Option<u64> {
+        let n = self.0.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (digits, rest) = self.0.split_at(n);
+        if n == 0 || (n > 1 && digits[0] == b'0') {
+            return None;
+        }
+        let value = digits.iter().try_fold(0u64, |v, d| {
+            v.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+        })?;
+        self.0 = rest;
+        Some(value)
+    }
+
+    fn int(&mut self) -> Option<i32> {
+        let negative = self.eat(b"-").is_some();
+        let n = self.digits()?;
+        if negative {
+            // `-0` is left to serde.
+            (n != 0)
+                .then(|| 0i64.checked_sub_unsigned(n))
+                .flatten()?
+                .try_into()
+                .ok()
+        } else {
+            n.try_into().ok()
+        }
+    }
+
+    /// Two numbers, with `between` between them.
+    fn pair(&mut self, between: &[u8]) -> Option<(i32, i32)> {
+        let a = self.int()?;
+        self.eat(between)?;
+        Some((a, self.int()?))
+    }
+
+    /// The rest of a string with no escapes or control characters, and its
+    /// closing quote.
+    fn plain_string(&mut self) -> Option<&'a str> {
+        let end = self.0.iter().position(|&b| b == b'"')?;
+        let (text, rest) = self.0.split_at(end);
+        if text.iter().any(|&b| b == b'\\' || b < 0x20) {
+            return None;
+        }
+        self.0 = &rest[1..];
+        std::str::from_utf8(text).ok()
+    }
+
+    fn down(&mut self) -> Option<bool> {
+        self.eat(b",\"down\":")?;
+        let down = if self.eat(b"true").is_some() {
+            true
+        } else {
+            self.eat(b"false")?;
+            false
+        };
+        Some(down)
     }
 }
 
@@ -259,7 +380,7 @@ pub(crate) fn track(held: &mut Vec<InputEvent>, event: InputEvent) {
     }
 }
 
-/// Streams a recording to disk, flushing each line so a crash loses little.
+/// Flushes each line, so a crash loses little.
 pub struct RecordingWriter<W: Write> {
     out: W,
 }
@@ -281,7 +402,6 @@ impl<W: Write> RecordingWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::Key;
     use crate::preset::MouseMode;
     use crate::timeops::{self, Join};
 
@@ -340,6 +460,150 @@ mod tests {
         );
     }
 
+    /// Every kind of event, with awkward values.
+    fn every_kind() -> Vec<InputEvent> {
+        let mut kinds = Vec::new();
+        let keys = crate::keys::KEYS.iter().map(|k| Key(k.hid));
+        for key in keys.chain([Key(0), Key(3), Key(255), Key(u16::MAX)]) {
+            kinds.extend([true, false].map(|down| InputEvent::Key { key, down }));
+        }
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Back,
+            MouseButton::Forward,
+        ] {
+            kinds.extend([true, false].map(|down| InputEvent::Button { button, down }));
+        }
+        let numbers = [0, 1, -1, 9, -10, 12345, i32::MAX, i32::MIN, i32::MAX - 1];
+        for a in numbers {
+            for b in numbers {
+                kinds.push(InputEvent::MoveRel { dx: a, dy: b });
+                kinds.push(InputEvent::MoveAbs { x: a, y: b });
+                kinds.push(InputEvent::Wheel { dx: a, dy: b });
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn fast_lines_read_as_serde_reads_them() {
+        for event in every_kind() {
+            for t in [0, 1, 10, 999_999, u64::MAX] {
+                let e = TimedEvent { t, event };
+                let line = serde_json::to_string(&e).unwrap();
+                let by_serde: TimedEvent = serde_json::from_str(&line).unwrap();
+                assert_eq!(by_serde, e);
+                assert_eq!(fast_event(&line), Some(e), "{line}");
+            }
+        }
+        // Lines this program doesn't write are serde's, to accept or refuse.
+        let odd = [
+            r#"{"e":"key","key":"KeyW","down":true,"t":5}"#,
+            r#"{"t":5,"e":"key","down":true,"key":"KeyW"}"#,
+            r#"{ "t": 5, "e": "wheel", "dx": 0, "dy": 1 }"#,
+            r#"{"t":5,"e":"wheel","dx":0,"dy":1} "#,
+            r#"{"t":5,"e":"wheel","dx":-0,"dy":1}"#,
+            r#"{"t":05,"e":"wheel","dx":0,"dy":1}"#,
+            r#"{"t":5,"e":"wheel","dx":01,"dy":1}"#,
+            r#"{"t":5.0,"e":"wheel","dx":0,"dy":1}"#,
+            r#"{"t":5,"e":"wheel","dx":0,"dy":1,"extra":2}"#,
+            r#"{"t":5,"e":"wheel","dx":2147483648,"dy":1}"#,
+            r#"{"t":5,"e":"wheel","dx":-2147483649,"dy":1}"#,
+            r#"{"t":18446744073709551616,"e":"wheel","dx":0,"dy":1}"#,
+            r#"{"t":-5,"e":"wheel","dx":0,"dy":1}"#,
+            r#"{"t":5,"e":"key","key":"Key\u0057","down":true}"#,
+            r#"{"t":5,"e":"key","key":"KeyWW","down":true}"#,
+            r#"{"t":5,"e":"key","key":"hid:70000","down":true}"#,
+            r#"{"t":5,"e":"key","key":"hid:+7","down":true}"#,
+            r#"{"t":5,"e":"key","key":"hid:","down":true}"#,
+            r#"{"t":5,"e":"button","button":"Left","down":true}"#,
+            r#"{"t":5,"e":"button","button":"left","down":1}"#,
+            r#"{"t":5,"e":"move_rel","dx":1}"#,
+            r#"{"t":5,"e":"nope","dx":1,"dy":1}"#,
+            r#"{"t":5,"e":"wheel","dx":0,"dy":1"#,
+            r#"{"t":5,"e":"wheel","dx":0,"dy":1}}"#,
+            r#"{"t":5}"#,
+            "",
+        ];
+        for line in odd {
+            let ours = parse_event(line).map_err(|e| e.to_string());
+            let serde = serde_json::from_str::<TimedEvent>(line).map_err(|e| e.to_string());
+            assert_eq!(ours, serde, "{line}");
+        }
+    }
+
+    #[test]
+    fn random_recordings_round_trip() {
+        let mut seed = 7u64;
+        let mut next = |below: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below.max(1)
+        };
+        let kinds = every_kind();
+        for round in 0..300 {
+            let mut t = 0;
+            let events = (0..next(200))
+                .map(|_| {
+                    t += [0, 1, 1_000, 1 << 40][next(4) as usize];
+                    TimedEvent {
+                        t,
+                        event: kinds[next(kinds.len() as u64) as usize],
+                    }
+                })
+                .collect();
+            let r = Recording {
+                header: Header {
+                    format: FORMAT_VERSION,
+                    os: ["linux", "windows", "a \"quoted\" \\ os\n"][next(3) as usize].into(),
+                    homed: next(2) == 0,
+                },
+                events,
+            };
+            let text = r.to_jsonl().unwrap();
+            assert_eq!(Recording::parse(&text).unwrap(), r, "round {round}");
+            // A line cut off anywhere in the last event still loses only that.
+            if let Some(cut) = (!r.events.is_empty()).then(|| text.len() - 2 - next(8) as usize) {
+                let kept = Recording::parse(&text[..cut]).unwrap();
+                assert_eq!(kept.events, r.events[..r.events.len() - 1], "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_writer_flushes_every_line_as_it_goes() {
+        #[derive(Default)]
+        struct Disk {
+            pending: Vec<u8>,
+            flushed: Vec<u8>,
+        }
+        impl Write for &mut Disk {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed.append(&mut self.pending);
+                Ok(())
+            }
+        }
+        let mut disk = Disk::default();
+        let event = TimedEvent {
+            t: 5,
+            event: InputEvent::Wheel { dx: 0, dy: 1 },
+        };
+        RecordingWriter::new(&mut disk, &Header::new(false))
+            .unwrap()
+            .write(&event)
+            .unwrap();
+        assert!(disk.pending.is_empty());
+        let on_disk = Recording::parse(std::str::from_utf8(&disk.flushed).unwrap()).unwrap();
+        assert_eq!(on_disk.events, [event]);
+    }
+
     #[test]
     fn tolerates_only_a_cut_off_final_line() {
         let text = sample().to_jsonl().unwrap();
@@ -356,6 +620,31 @@ mod tests {
         let text = "{\"format\":1,\"os\":\"x\"}\n{\"t\":5,\"e\":\"wheel\",\"dx\":0,\"dy\":1}\n{\"t\":1,\"e\":\"wheel\",\"dx\":0,\"dy\":1}\n";
         let err = Recording::parse(text).unwrap_err().to_string();
         assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn a_header_accepts_unknown_fields_and_older_ones_still_load() {
+        let newer = "{\"format\":1,\"os\":\"x\",\"homed\":true,\"added_later\":[1]}\n";
+        assert!(Recording::parse(newer).unwrap().header.homed);
+        let older = "{\"format\":1,\"os\":\"x\"}\n";
+        assert!(!Recording::parse(older).unwrap().header.homed);
+    }
+
+    #[test]
+    fn a_cut_leaves_out_a_press_at_its_end_unless_that_is_the_scripts_end() {
+        let r = made(vec![
+            (0, key("KeyA", true)),
+            (100, key("KeyA", false)),
+            (200, key("KeyB", true)),
+            (250, key("KeyB", false)),
+            (300, key("KeyC", true)),
+        ]);
+        let has = |cut: &Recording, name| cut.events.iter().any(|e| e.event == key(name, true));
+        let to_200 = keep(&r, 0, Some(200)).unwrap();
+        assert!(has(&to_200, "KeyA") && !has(&to_200, "KeyB"), "half-open");
+        let to_end = keep(&r, 0, Some(300)).unwrap();
+        assert!(has(&to_end, "KeyC"), "the script's end is included");
+        assert_eq!(to_end, r);
     }
 
     #[test]

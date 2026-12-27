@@ -2,6 +2,7 @@
 
 use crate::event::{InputEvent, MouseButton};
 use crate::keys::Key;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -11,7 +12,9 @@ pub enum HotkeyAction {
     Overlay,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The `[hotkeys]` table of `config.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Hotkeys {
     pub record: Key,
     pub play_pause: Key,
@@ -36,19 +39,18 @@ impl Hotkeys {
         key == self.record || key == self.play_pause || key == self.panic || key == self.overlay
     }
 
-    /// The action for an event. Only the press triggers it.
     pub fn action(&self, event: &InputEvent) -> Option<HotkeyAction> {
-        match *event {
-            InputEvent::Key { key, down: true } if key == self.panic => Some(HotkeyAction::Panic),
-            InputEvent::Key { key, down: true } if key == self.overlay => {
-                Some(HotkeyAction::Overlay)
-            }
-            InputEvent::Key { key, down: true } if key == self.record => Some(HotkeyAction::Record),
-            InputEvent::Key { key, down: true } if key == self.play_pause => {
-                Some(HotkeyAction::PlayPause)
-            }
-            _ => None,
-        }
+        let InputEvent::Key { key, down: true } = *event else {
+            return None;
+        };
+        [
+            (self.panic, HotkeyAction::Panic),
+            (self.overlay, HotkeyAction::Overlay),
+            (self.record, HotkeyAction::Record),
+            (self.play_pause, HotkeyAction::PlayPause),
+        ]
+        .into_iter()
+        .find_map(|(k, action)| (k == key).then_some(action))
     }
 }
 
@@ -59,8 +61,7 @@ pub fn is_typing_key(key: Key) -> bool {
     matches!(key.0, 4..=57 | 79..=82 | 100 | 224..=231)
 }
 
-/// Pixels of accumulated motion that count as the user moving the mouse, so
-/// sensor jitter or a bumped desk doesn't abort a run.
+/// Accumulated motion that counts as the user moving the mouse, above jitter.
 const MOVE_THRESHOLD: i64 = 8;
 
 /// Decides whether physical events mean the user has taken over.
@@ -76,10 +77,9 @@ impl ActivityDetector {
         (self.dx, self.dy)
     }
 
-    /// Key and button releases never count: the key that launched a run is
-    /// usually released just after it starts. Neither do absolute positions,
-    /// because a game recentring its cursor also changes them; relative motion
-    /// comes straight from the device.
+    /// Releases don't count, as the key that launched a run is let go just after
+    /// it starts; nor do absolute positions, which a game recentring its cursor
+    /// changes.
     pub fn is_activity(&mut self, event: &InputEvent, hotkeys: &Hotkeys) -> bool {
         match *event {
             InputEvent::Key { key, down } => down && !hotkeys.contains(key),
@@ -95,8 +95,8 @@ impl ActivityDetector {
     }
 }
 
-/// Tracks a pause caused by the user's own input, and decides when it's over:
-/// nothing held down, and no input for the idle time.
+/// A pause caused by the user's own input, over once nothing is held and
+/// they've been idle.
 #[derive(Debug, Default)]
 pub struct InputPause {
     last_input_us: u64,
@@ -143,12 +143,7 @@ mod tests {
     use super::*;
 
     fn hk() -> Hotkeys {
-        Hotkeys {
-            record: Key::from_name("F9").unwrap(),
-            play_pause: Key::from_name("F10").unwrap(),
-            panic: Key::from_name("F12").unwrap(),
-            overlay: Key::from_name("F8").unwrap(),
-        }
+        Hotkeys::default()
     }
 
     #[test]

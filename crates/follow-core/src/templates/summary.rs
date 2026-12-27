@@ -1,6 +1,6 @@
 //! What a template would do, so that it can be read before it's used. It's
-//! worked out from the compiled events, so nothing it does can hide in how the
-//! steps are written. It never says that a template is safe.
+//! worked out from the compiled events, so nothing can hide in how the steps
+//! are written.
 
 use super::text::short;
 use super::Template;
@@ -163,13 +163,9 @@ fn find_presses(events: &[TimedEvent]) -> Vec<Press> {
     let modifiers = MODIFIERS.map(|name| (name, Key::from_name(name).map(Input::Key)));
     let mut moved = 0u64;
     for (at, e) in events.iter().enumerate() {
-        let (input, down) = match e.event {
-            InputEvent::Key { key, down } => (Input::Key(key), down),
-            InputEvent::Button { button, down } => (Input::Button(button), down),
-            event => {
-                moved += u64::from(event.is_motion());
-                continue;
-            }
+        let Some((input, down)) = Input::of(&e.event) else {
+            moved += u64::from(e.event.is_motion());
+            continue;
         };
         if !down {
             if let Some((press, since, moved_before)) = held.get_mut(&input).and_then(Vec::pop) {
@@ -373,12 +369,7 @@ fn shortcuts(presses: &[Press]) -> Option<String> {
         }
     }
     let more = found.len().saturating_sub(NAMED);
-    let mut names = found
-        .iter()
-        .take(NAMED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut names = found[..found.len() - more].join(", ");
     if more > 0 {
         names += &format!(" and {more} more");
     }

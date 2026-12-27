@@ -16,10 +16,12 @@ mod step;
 mod store;
 mod summary;
 #[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
 mod tests;
 mod text;
 
-pub use files::{read_file, read_limited};
+pub use files::{read_file, read_limited, replace_file};
 pub use format::{parse, Problem, Problems, FORMAT};
 pub use ids::Id;
 pub use insert::{insert, Inserted};

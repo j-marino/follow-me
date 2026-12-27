@@ -51,7 +51,7 @@ pub fn items(
         }
         let shown = inside.intersect(visible);
         if shown.width() > 90.0 && shown.height() > 24.0 {
-            let mut text = format!("{} × {}", border.size.0, border.size.1);
+            let mut text = size_text(border.size.0, border.size.1);
             if let (0, Some(note)) = (i, note) {
                 text = format!("{text}, {note}");
             }
@@ -70,8 +70,7 @@ fn size_text(width: i32, height: i32) -> String {
     format!("{width} × {height}")
 }
 
-/// Settings, Monitor. `draft` can be invalid while it's typed, and is then not
-/// saved. Returns whether it's changed.
+/// `draft` can be invalid while it's typed. Returns whether it's changed.
 pub fn settings_ui(ui: &mut egui::Ui, draft: &mut MonitorView, detected: &[Area]) -> bool {
     let before = draft.clone();
     ui.horizontal(|ui| {

@@ -37,9 +37,9 @@ On Linux, real input needs the helper installed: `sudo tools/linux/install-input
 
 ## Conventions
 - **Comments explain why,** not what. User-facing text is plain, short and British-leaning, with no marketing words.
-- **Write files atomically,** by writing beside them and renaming over: `templates::files::replace_file`. A failed save must leave the old file.
+- **Write files atomically,** by writing beside them and renaming over: `follow_core::templates::replace_file`. A failed save must leave the old file. Clippy refuses `fs::write` and `File::create` (`clippy.toml`); allow one only where nothing can be lost, with the reason beside it.
 - **The panic key must always work:** minimised, busy, mid-hub-start, during a recording. Every exit path releases held input.
-- **Hooks must stay fast.** Windows removes a slow low-level hook, and the panic key goes with it. No I/O or allocation in hook paths.
+- **Hooks must stay fast.** Windows removes a slow low-level hook, and the panic key goes with it. No I/O or allocation in hook paths: `follow-core/tests/hook_paths_dont_allocate.rs` checks `Matcher` and `KeySet`, so keep hook state in them.
 - **New config goes in new files.** `config.toml` and `preset.toml` refuse unknown keys, so new keys there would make older builds refuse the file. See `view.toml` and `hub.toml`. A recording's header accepts unknown fields.
 - **Nothing types at a lock screen.** An unknown lock state counts as locked for anything that starts without a keypress in follow-me.
 - **No new dependencies without need.** Check any that are added build on 1.88.

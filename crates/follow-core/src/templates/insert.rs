@@ -1,5 +1,4 @@
-//! Adding a template's steps to a preset. Steps are copies, so changing or
-//! removing the template later never changes the preset.
+//! Adding copies of a template's steps to a preset.
 
 use super::Template;
 use crate::preset::{MouseMode, Preset};
@@ -14,8 +13,7 @@ pub struct Inserted {
 
 /// Adds `template`'s steps to the end of `target`'s. `has_recording` says
 /// whether the preset plays a recording now, which steps would take over from.
-/// `units` is the calibration to use for turns where the preset has none. A
-/// refusal says why; "Use as new preset" is always the way round it.
+/// `units` is the calibration to use for turns where the preset has none.
 pub fn insert(
     target: &Preset,
     has_recording: bool,
@@ -32,7 +30,6 @@ pub fn insert(
     let takes_over =
         "It now plays steps instead of its recording. Clear steps goes back to the recording.";
     match (has_steps, has_recording, target.mouse_mode) {
-        // Nothing in it, so it takes the template's mode.
         (false, false, _) => {
             preset.mouse_mode = if positioned {
                 MouseMode::Absolute

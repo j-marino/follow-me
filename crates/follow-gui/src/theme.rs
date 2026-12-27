@@ -10,7 +10,6 @@ pub const RED: Color32 = Color32::from_rgb(226, 75, 74);
 pub const AMBER: Color32 = Color32::from_rgb(224, 160, 50);
 pub const GREEN: Color32 = Color32::from_rgb(70, 180, 105);
 
-/// Uses the system's own interface font, where it can be found.
 pub fn load_fonts(ctx: &egui::Context) {
     let candidates = [
         "C:\\Windows\\Fonts\\segoeui.ttf",
@@ -31,7 +30,6 @@ pub fn load_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The background behind the panels.
 pub fn surface(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgb(30, 31, 34)
@@ -144,7 +142,6 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     });
 }
 
-/// The editor's tools, and a few commands, as small drawings.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Select,
@@ -185,7 +182,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, colour: Color
             painter.circle_filled(p(0.6, -0.6), 2.6, colour);
         }
         Icon::Box => {
-            // A dashed square.
             let corners = [p(-0.7, -0.7), p(0.7, -0.7), p(0.7, 0.7), p(-0.7, 0.7)];
             for i in 0..4 {
                 let (a, b) = (corners[i], corners[(i + 1) % 4]);
@@ -195,23 +191,19 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, colour: Color
                 }
             }
         }
-        Icon::Eraser => {
+        Icon::Eraser | Icon::ErasePath => {
             painter.add(egui::Shape::convex_polygon(
                 vec![p(-0.7, 0.2), p(0.0, -0.6), p(0.7, 0.0), p(0.0, 0.75)],
                 Color32::TRANSPARENT,
                 stroke,
             ));
-            painter.line_segment([p(-0.35, -0.2), p(0.35, 0.4)], stroke);
-        }
-        Icon::ErasePath => {
-            // The eraser, with a cross: it takes the path away altogether.
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(-0.7, 0.2), p(0.0, -0.6), p(0.7, 0.0), p(0.0, 0.75)],
-                Color32::TRANSPARENT,
-                stroke,
-            ));
-            painter.line_segment([p(0.35, -0.75), p(0.85, -0.25)], stroke);
-            painter.line_segment([p(0.85, -0.75), p(0.35, -0.25)], stroke);
+            if icon == Icon::Eraser {
+                painter.line_segment([p(-0.35, -0.2), p(0.35, 0.4)], stroke);
+            } else {
+                // A cross: it takes the path away altogether.
+                painter.line_segment([p(0.35, -0.75), p(0.85, -0.25)], stroke);
+                painter.line_segment([p(0.85, -0.75), p(0.35, -0.25)], stroke);
+            }
         }
         Icon::Press => {
             painter.circle_filled(c, s * 0.32, colour);

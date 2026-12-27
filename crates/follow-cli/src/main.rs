@@ -364,7 +364,7 @@ fn cmd_play(
         return Ok(true);
     }
 
-    // Refuse to run without capture, as there would be no panic stop.
+    // Without capture there's no panic stop (`play_refuses_to_run_without_input_capture`).
     let hotkeys = store.hotkeys()?;
     let rx = start_capture_channel()?;
     println!(

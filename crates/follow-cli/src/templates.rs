@@ -381,7 +381,6 @@ fn too_many() -> String {
     )
 }
 
-/// An entry as `list` shows it.
 struct Row {
     id: String,
     status: &'static str,

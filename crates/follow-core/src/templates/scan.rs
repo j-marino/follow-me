@@ -1,5 +1,4 @@
-//! Listing a store. Whatever's wrong with one entry is shown on that entry, and
-//! never stops the others.
+//! Listing a store. Whatever's wrong with one entry is shown on that entry.
 
 use super::files::{self, Child, What};
 use super::ids::{fold, Id};
@@ -17,7 +16,7 @@ pub enum State {
         duration_us: u64,
     },
     Broken(Vec<Problem>),
-    /// A link, which is never followed.
+    /// A link.
     Skipped,
 }
 
@@ -55,8 +54,9 @@ impl TemplateStore {
     /// How many templates a folder holds, broken ones included.
     pub fn count_in(&self, folder: &Found) -> Result<usize> {
         let scan = scan_dir(&folder.path, &format!("{}/", folder.id))?;
-        let templates = scan.entries.iter();
-        Ok(templates
+        Ok(scan
+            .entries
+            .iter()
             .filter(|entry| !matches!(entry.state, State::Folder))
             .count())
     }

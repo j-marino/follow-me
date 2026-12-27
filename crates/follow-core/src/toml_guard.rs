@@ -58,7 +58,6 @@ pub(crate) fn first_fault(text: &str, max_depth: u32, dotted: Dotted) -> Option<
             problem.get_or_insert((event.span().start(), Fault::TooDeep));
         }
     };
-    // The parser's own recursion is stopped a little after that limit.
     let mut guarded = RecursionGuard::new(&mut see, max_depth + 1);
     parse_document(&tokens, &mut guarded, &mut ());
     problem

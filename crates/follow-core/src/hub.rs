@@ -4,7 +4,7 @@
 
 use crate::event::{InputEvent, MouseButton};
 use crate::hotkey::Hotkeys;
-use crate::keys::Key;
+use crate::keys::{Key, KeySet};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -27,10 +27,6 @@ impl Mods {
 
     pub fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.0 == 0
     }
 }
 
@@ -65,6 +61,7 @@ impl Trigger {
     }
 }
 
+/// Each button's name on disk and the name people know it by.
 const BUTTON_NAMES: [(MouseButton, &str, &str); 5] = [
     (MouseButton::Left, "MouseLeft", "Left button"),
     (MouseButton::Right, "MouseRight", "Right button"),
@@ -72,6 +69,14 @@ const BUTTON_NAMES: [(MouseButton, &str, &str); 5] = [
     (MouseButton::Back, "MouseBack", "Back button"),
     (MouseButton::Forward, "MouseForward", "Forward button"),
 ];
+
+fn button_names(button: MouseButton) -> (&'static str, &'static str) {
+    BUTTON_NAMES
+        .iter()
+        .find(|(b, ..)| *b == button)
+        .map(|&(_, file, friendly)| (file, friendly))
+        .expect("every button has names")
+}
 
 /// Modifiers plus one key or button. On disk it's "Ctrl+Alt+Digit1".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,12 +91,7 @@ impl Combo {
         let mut out = self.mod_prefix();
         match self.trigger {
             Trigger::Key(key) => out.push_str(&friendly_key(key)),
-            Trigger::Button(b) => out.push_str(
-                BUTTON_NAMES
-                    .iter()
-                    .find(|(x, ..)| *x == b)
-                    .map_or("button", |(_, _, f)| f),
-            ),
+            Trigger::Button(b) => out.push_str(button_names(b).1),
         }
         out
     }
@@ -143,12 +143,7 @@ impl fmt::Display for Combo {
         f.write_str(&self.mod_prefix())?;
         match self.trigger {
             Trigger::Key(key) => write!(f, "{key}"),
-            Trigger::Button(b) => f.write_str(
-                BUTTON_NAMES
-                    .iter()
-                    .find(|(x, ..)| *x == b)
-                    .map_or("MouseMiddle", |(_, n, _)| n),
-            ),
+            Trigger::Button(b) => f.write_str(button_names(b).0),
         }
     }
 }
@@ -222,12 +217,6 @@ pub enum Verdict {
     Refused(String),
 }
 
-impl Verdict {
-    pub fn is_refused(&self) -> bool {
-        matches!(self, Verdict::Refused(_))
-    }
-}
-
 fn is_f_key(key: Key) -> bool {
     key.to_string()
         .strip_prefix('F')
@@ -244,10 +233,10 @@ pub fn check(combo: &Combo, hotkeys: &Hotkeys, others: &[(Combo, String)]) -> Ve
     const A: u8 = Mods::ALT;
     const W: u8 = Mods::WIN;
     let key_name = match combo.trigger {
-        Trigger::Key(k) => Some(k.to_string()),
-        Trigger::Button(_) => None,
+        Trigger::Key(k) => k.to_string(),
+        Trigger::Button(_) => String::new(),
     };
-    let name = key_name.as_deref().unwrap_or("");
+    let name = key_name.as_str();
     if let Trigger::Key(key) = combo.trigger {
         if modifier_of(key).is_some() {
             return Refused("a modifier on its own would stop you typing".into());
@@ -349,45 +338,61 @@ pub enum Decision {
 /// passed through too.
 pub type Entry = (Combo, u16, bool);
 
-/// Matches combinations as events come. Small and without I/O, as it runs
-/// inside a low-level hook, where slowness gets the hook removed.
+/// Runs inside a low-level hook, where slowness gets the hook removed, so no
+/// I/O or allocation: `tests/hook_paths_dont_allocate.rs`.
 #[derive(Default, Debug)]
 pub struct Matcher {
-    /// Each modifier key held, by its key, as both sides count.
-    held: Vec<(Key, u8)>,
+    held: KeySet,
     /// Triggers pressed as a mapping's, until they're released.
-    active: Vec<(Trigger, u16, bool)>,
+    active: [Option<(Trigger, u16, bool)>; 8],
     table: Vec<Entry>,
 }
 
 impl Matcher {
-    /// What's matched from now. Triggers already down still have their
-    /// releases swallowed.
+    pub const fn new() -> Self {
+        Matcher {
+            held: KeySet::new(),
+            active: [None; 8],
+            table: Vec::new(),
+        }
+    }
+
     pub fn set_table(&mut self, table: Vec<Entry>) {
         self.table = table;
     }
 
     pub fn mods(&self) -> Mods {
-        Mods(self.held.iter().fold(0, |m, (_, b)| m | b))
+        Mods(
+            self.held
+                .iter()
+                .filter_map(modifier_of)
+                .fold(0, |m, b| m | b),
+        )
     }
 
     /// A key's auto-repeat: the hub's only if its press was.
     pub fn repeat(&self, event: &InputEvent) -> Decision {
         match Trigger::of(event) {
-            Some((trigger, _)) => self.active.iter().find(|(t, ..)| *t == trigger).map_or(
-                Decision::Pass,
-                |&(_, id, swallow)| Decision::Hub { id, swallow },
-            ),
+            Some((trigger, _)) => self
+                .active
+                .iter()
+                .flatten()
+                .find(|(t, ..)| *t == trigger)
+                .map_or(Decision::Pass, |&(_, id, swallow)| Decision::Hub {
+                    id,
+                    swallow,
+                }),
             None => Decision::Pass,
         }
     }
 
     pub fn on_event(&mut self, event: &InputEvent) -> Decision {
         if let InputEvent::Key { key, down } = *event {
-            if let Some(bit) = modifier_of(key) {
-                self.held.retain(|(k, _)| *k != key);
+            if modifier_of(key).is_some() {
                 if down {
-                    self.held.push((key, bit));
+                    self.held.insert(key);
+                } else {
+                    self.held.remove(key);
                 }
                 return Decision::Pass;
             }
@@ -395,12 +400,15 @@ impl Matcher {
         let Some((trigger, down)) = Trigger::of(event) else {
             return Decision::Pass;
         };
-        if let Some(i) = self.active.iter().position(|(t, ..)| *t == trigger) {
-            let (_, id, swallow) = self.active[i];
-            if !down {
-                self.active.remove(i);
+        for slot in &mut self.active {
+            if let Some((t, id, swallow)) = *slot {
+                if t == trigger {
+                    if !down {
+                        *slot = None;
+                    }
+                    return Decision::Hub { id, swallow };
+                }
             }
-            return Decision::Hub { id, swallow };
         }
         if !down {
             return Decision::Pass;
@@ -412,7 +420,9 @@ impl Matcher {
             .find(|(c, ..)| c.trigger == trigger && c.mods == mods)
         {
             Some(&(_, id, pass)) => {
-                self.active.push((trigger, id, !pass));
+                if let Some(free) = self.active.iter_mut().find(|a| a.is_none()) {
+                    *free = Some((trigger, id, !pass));
+                }
                 Decision::Hub { id, swallow: !pass }
             }
             None => Decision::Pass,
@@ -497,8 +507,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// Reads a file, keeping what it can: unknown fields are ignored, and a
-    /// mapping that can't be read is left out and named in the problems.
+    /// A mapping that can't be read is left out and named in the problems.
     pub fn from_toml(text: &str) -> Result<(Hub, Vec<String>), String> {
         crate::toml_guard::check(text).map_err(|e| format!("hub.toml: {e}"))?;
         let value: toml::Table = text.parse().map_err(|e| format!("hub.toml: {e}"))?;
@@ -630,7 +639,11 @@ mod tests {
             "ArrowUp",
             "Digit1",
         ] {
-            assert!(v(refused).is_refused(), "{refused}: {:?}", v(refused));
+            assert!(
+                matches!(v(refused), Verdict::Refused(_)),
+                "{refused}: {:?}",
+                v(refused)
+            );
         }
         for warned in [
             "Ctrl+C",
@@ -770,6 +783,35 @@ mod tests {
     }
 
     #[test]
+    fn triggers_held_beyond_the_slots_still_match_but_their_releases_pass() {
+        let names = [
+            "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21",
+        ];
+        let mut m = Matcher::default();
+        m.set_table(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (c(n), i as u16, false))
+                .collect(),
+        );
+        for (i, n) in names.iter().enumerate() {
+            let id = i as u16;
+            let hub = Decision::Hub { id, swallow: true };
+            assert_eq!(m.on_event(&key(n, true)), hub, "{n}");
+        }
+        for (i, n) in names.iter().enumerate() {
+            let id = i as u16;
+            let expected = if i < m.active.len() {
+                Decision::Hub { id, swallow: true }
+            } else {
+                Decision::Pass
+            };
+            assert_eq!(m.on_event(&key(n, false)), expected, "{n}");
+        }
+    }
+
+    #[test]
     fn file_keeps_what_it_can() {
         let text = r#"
 on = true
@@ -818,7 +860,6 @@ preset = "gone"
             vec![(c("Ctrl+Alt+1"), 0, false), (c("MouseBack"), 1, true)]
         );
         assert_eq!(skipped.len(), 4, "{skipped:?}");
-        // Saved and read back, it's the same.
         let (again, none) = Hub::from_toml(&hub.to_toml()).unwrap();
         assert_eq!(again, hub);
         assert!(none.is_empty());

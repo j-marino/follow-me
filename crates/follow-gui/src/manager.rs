@@ -1,7 +1,7 @@
 //! "Manage templates…": the whole store as a tree, with what's chosen shown
-//! beside it, and everything that can be done to templates and folders. Every
-//! change can be undone, and removing only ever moves things to Removed.
+//! beside it, and everything that can be done to templates and folders.
 
+use crate::templates_view::SUGGESTED_UNITS;
 use crate::theme::{AMBER, RED};
 use eframe::egui::{self, RichText};
 use follow_core::templates::{
@@ -10,14 +10,12 @@ use follow_core::templates::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How often the tree is read again while the window's open, so files added
-/// by other programs show.
+/// So files added by other programs show.
 const RESCAN: Duration = Duration::from_secs(2);
 
 /// A change, as what undoes it: running one returns the one that undoes that.
 #[derive(Clone, Debug)]
 enum Op {
-    /// Move these to Removed.
     Remove(Vec<String>),
     /// Put these entries in Removed back.
     Restore(Vec<String>),
@@ -32,9 +30,7 @@ enum Op {
     },
 }
 
-/// What the manager asks the app to do.
 pub enum Request {
-    /// Add this template to the open preset.
     Add(Template, Option<f64>),
     /// Make a preset that plays only this.
     UseAsNew(String),
@@ -56,7 +52,6 @@ pub struct Manager {
     redo: Vec<Op>,
     pub error: Option<String>,
     note: Option<String>,
-    /// Whether it has the keys: F2, Del and undo mustn't reach the presets.
     pub focused: bool,
 }
 
@@ -71,7 +66,7 @@ impl Manager {
             name_field: String::new(),
             move_field: String::new(),
             folder_field: String::new(),
-            units: 6.667,
+            units: SUGGESTED_UNITS,
             show_removed: false,
             removed: Vec::new(),
             undo: Vec::new(),
@@ -114,12 +109,9 @@ impl Manager {
             })
         });
         if let Some(Ok((t, _))) = &self.details {
-            self.units = t.units_per_degree.unwrap_or(6.667);
+            self.units = t.units_per_degree.unwrap_or(SUGGESTED_UNITS);
         }
-        self.name_field = id
-            .as_deref()
-            .map(|i| i.rsplit('/').next().unwrap_or(i).to_string())
-            .unwrap_or_default();
+        self.name_field = id.as_deref().map(leaf).unwrap_or_default().to_string();
         self.move_field = id
             .as_deref()
             .and_then(|i| i.rsplit_once('/').map(|(f, _)| f.to_string()))
@@ -135,7 +127,6 @@ impl Manager {
         })
     }
 
-    /// Runs a change, keeping what undoes it.
     fn run(&mut self, store: &TemplateStore, op: Op) -> bool {
         self.note = None;
         match apply(store, &op) {
@@ -166,7 +157,6 @@ impl Manager {
                 to.push(inverse);
                 self.error = None;
             }
-            // It can't be done now, say as a name's been taken since, so it stays.
             Err(e) => {
                 from.push(op);
                 self.error = Some(format!("Couldn't: {e}"));
@@ -176,7 +166,38 @@ impl Manager {
     }
 }
 
-/// Does `op`, returning what undoes it.
+pub(crate) fn open_folder(path: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(drop)
+}
+
+fn leaf(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+/// New folders, which take what's in them, and new templates in old folders.
+fn outermost(folders: &[String], templates: &[String]) -> Vec<String> {
+    let inside_new = |id: &String| {
+        folders.iter().any(|f| {
+            id.strip_prefix(f.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    folders
+        .iter()
+        .chain(templates)
+        .filter(|id| !inside_new(id))
+        .cloned()
+        .collect()
+}
+
 fn apply(store: &TemplateStore, op: &Op) -> Result<Op, String> {
     let e = |e: anyhow::Error| format!("{e:#}");
     match op {
@@ -215,7 +236,6 @@ fn apply(store: &TemplateStore, op: &Op) -> Result<Op, String> {
     }
 }
 
-/// The window. Returns what the app should do for it.
 pub fn manager_window(
     ctx: &egui::Context,
     manager: &mut Manager,
@@ -272,16 +292,8 @@ pub fn manager_window(
                     manager.export(&store);
                 }
                 if ui.button("Open folder").clicked() {
-                    let program = if cfg!(windows) {
-                        "explorer"
-                    } else {
-                        "xdg-open"
-                    };
                     let _ = std::fs::create_dir_all(store.root());
-                    if let Err(e) = std::process::Command::new(program)
-                        .arg(store.root())
-                        .spawn()
-                    {
+                    if let Err(e) = open_folder(store.root()) {
                         manager.error = Some(format!("Couldn't open the folder: {e}"));
                     }
                 }
@@ -307,18 +319,11 @@ pub fn manager_window(
                 manager.details_ui(&mut cols[1], &store, &mut request, can_add);
             });
         });
-    // It has the keys while the pointer's over it or it was last clicked.
-    if let Some(r) = &response {
-        let clicked_in = ctx.input(|i| i.pointer.any_pressed()) && r.response.hovered();
-        let clicked_out = ctx.input(|i| i.pointer.any_pressed()) && !r.response.hovered();
-        if clicked_in || r.response.hovered() {
-            manager.focused = true;
-        }
-        if clicked_out {
-            manager.focused = false;
-        }
-    } else {
-        manager.focused = false;
+    match &response {
+        Some(r) if r.response.hovered() => manager.focused = true,
+        Some(_) if ctx.input(|i| i.pointer.any_pressed()) => manager.focused = false,
+        Some(_) => {}
+        None => manager.focused = false,
     }
     request
 }
@@ -383,10 +388,9 @@ impl Manager {
             .and_then(|id| Id::parse(id).ok());
         match store.import(path, into.as_ref(), OnTaken::Number, false) {
             Ok(done) => {
-                let mut added = done.added.clone();
-                added.extend(done.folders.iter().cloned());
-                if !added.is_empty() {
-                    self.undo.push(Op::Remove(done.added.clone()));
+                let made = outermost(&done.folders, &done.added);
+                if !made.is_empty() {
+                    self.undo.push(Op::Remove(made));
                     self.redo.clear();
                 }
                 self.note = Some(format!(
@@ -409,15 +413,12 @@ impl Manager {
     fn export(&mut self, store: &TemplateStore) {
         let what = self.chosen.clone();
         let folder = what.as_deref().is_none_or(|id| self.is_folder(id));
-        let name = what
-            .as_deref()
-            .map(|id| id.rsplit('/').next().unwrap_or(id).to_string())
-            .unwrap_or_else(|| "templates".into());
+        let name = what.as_deref().map_or("templates", leaf);
         let dest: Option<PathBuf> = if folder {
             rfd::FileDialog::new()
                 .set_title("Choose where the folder goes")
                 .pick_folder()
-                .map(|d| d.join(&name))
+                .map(|d| d.join(name))
         } else {
             rfd::FileDialog::new()
                 .set_file_name(format!("{name}.toml"))
@@ -448,17 +449,8 @@ impl Manager {
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.folder_field)
                 .on_hover_text("Such as my_game/combat");
-            if ui.button("New folder").clicked() && !self.folder_field.trim().is_empty() {
-                let name = self.folder_field.trim().to_string();
-                match Id::parse(&name).and_then(|id| store.mkdir(&id)) {
-                    Ok(made) => {
-                        self.undo.push(Op::Remove(vec![made.as_str().to_string()]));
-                        self.redo.clear();
-                        self.folder_field.clear();
-                        self.rescan(store);
-                    }
-                    Err(e) => self.error = Some(format!("{e:#}")),
-                }
+            if ui.button("New folder").clicked() {
+                self.new_folder(store);
             }
         });
         let Some(scan) = &self.scan else {
@@ -476,7 +468,7 @@ impl Manager {
                     continue;
                 }
                 let depth = entry.id.matches('/').count();
-                let name = entry.id.rsplit('/').next().unwrap_or(&entry.id);
+                let name = leaf(&entry.id);
                 let (text, colour) = match &entry.state {
                     State::Folder => (format!("▸ {name}"), None),
                     State::Ready { .. } => (name.to_string(), None),
@@ -587,37 +579,21 @@ impl Manager {
                     Some((folder, _)) => format!("{folder}/{}", self.name_field.trim()),
                     None => self.name_field.trim().to_string(),
                 };
-                if self.run(
-                    store,
-                    Op::Rename {
-                        from: id.clone(),
-                        to: to.clone(),
-                    },
-                ) {
-                    self.choose(store, Some(to));
-                }
+                self.rename(store, &id, to);
             }
         });
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.move_field)
                 .on_hover_text("The folder to move it to, such as my_game. Empty for the top");
             if ui.button("Move to folder").clicked() {
-                let name = id.rsplit('/').next().unwrap_or(&id).to_string();
+                let name = leaf(&id);
                 let folder = self.move_field.trim().trim_matches('/');
                 let to = if folder.is_empty() {
-                    name
+                    name.to_string()
                 } else {
                     format!("{folder}/{name}")
                 };
-                if self.run(
-                    store,
-                    Op::Rename {
-                        from: id.clone(),
-                        to: to.clone(),
-                    },
-                ) {
-                    self.choose(store, Some(to));
-                }
+                self.rename(store, &id, to);
             }
         });
         if ui
@@ -629,10 +605,34 @@ impl Manager {
         }
     }
 
-    /// Puts a removed template back, under a free name beside its own if
-    /// that's been taken since.
+    /// Renames or moves `from`, keeping it chosen.
+    fn rename(&mut self, store: &TemplateStore, from: &str, to: String) {
+        let op = Op::Rename {
+            from: from.to_string(),
+            to: to.clone(),
+        };
+        if self.run(store, op) {
+            self.choose(store, Some(to));
+        }
+    }
+
+    fn new_folder(&mut self, store: &TemplateStore) {
+        let name = self.folder_field.trim();
+        if name.is_empty() {
+            return;
+        }
+        match Id::parse(name).and_then(|id| store.mkdir(&id)) {
+            Ok(made) => {
+                self.undo.push(Op::Remove(vec![made.as_str().to_string()]));
+                self.redo.clear();
+                self.folder_field.clear();
+                self.rescan(store);
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
     fn restore_entry(&mut self, store: &TemplateStore, entry: String, was: Option<Id>) {
-        // Taken since: back under the first free name beside it.
         let free = was
             .filter(|id| store.find(id).is_ok_and(|f| f.is_some()))
             .and_then(|id| {
@@ -708,6 +708,8 @@ impl Manager {
 }
 
 #[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -723,6 +725,44 @@ mod tests {
 
     fn id(s: &str) -> Id {
         Id::parse(s).unwrap()
+    }
+
+    #[test]
+    fn the_manager_has_the_keys_while_pointed_at_or_last_clicked() {
+        let (root, _) = home("keys");
+        let ctx = egui::Context::default();
+        let mut m = Manager::new();
+        let frame = |m: &mut Manager, open: bool, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                manager_window(ctx, m, &root, &mut { open }, false);
+            });
+        };
+        frame(&mut m, true, vec![]);
+        let window = ctx.memory(|mem| mem.area_rect(egui::Id::new("Templates")));
+        let inside = window.unwrap().center();
+        frame(&mut m, true, vec![egui::Event::PointerMoved(inside)]);
+        assert!(m.focused, "pointed at");
+
+        let outside = egui::pos2(5000.0, 5000.0);
+        frame(&mut m, true, vec![egui::Event::PointerMoved(outside)]);
+        assert!(m.focused, "and still, until something else is clicked");
+        let click = egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut m, true, vec![click]);
+        assert!(!m.focused, "clicked away from");
+
+        frame(&mut m, true, vec![egui::Event::PointerMoved(inside)]);
+        frame(&mut m, false, vec![]);
+        assert!(!m.focused, "closed");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -775,6 +815,65 @@ mod tests {
         assert!(store.find(&id("g/ring-2")).unwrap().is_some());
         m.step(&store, true);
         assert!(store.find(&id("g/ring-2")).unwrap().is_none(), "undone");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn making_a_folder_and_importing_can_be_undone() {
+        let (root, store) = home("undo-new");
+        let mut m = Manager::new();
+        m.folder_field = "g/new".into();
+        m.new_folder(&store);
+        assert!(m.error.is_none(), "{:?}", m.error);
+        assert!(m.is_folder("g/new"));
+        let file = root.join("zig.toml");
+        std::fs::write(&file, WAIT).unwrap();
+        m.import(&store, &file);
+        assert!(store.find(&id("zig")).unwrap().is_some());
+        m.step(&store, true);
+        assert!(store.find(&id("zig")).unwrap().is_none());
+        m.step(&store, true);
+        assert!(!m.is_folder("g/new"));
+        m.step(&store, false);
+        assert!(m.is_folder("g/new"), "and redone");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn importing_folders_is_undone_with_what_is_in_them() {
+        let (root, store) = home("undo-folders");
+        let mut m = Manager::new();
+        let src = root.join("pack");
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::create_dir_all(src.join("moves/deeper")).unwrap();
+        std::fs::write(src.join("moves/zig.toml"), WAIT).unwrap();
+        std::fs::write(src.join("top.toml"), WAIT).unwrap();
+        m.import(&store, &src);
+        assert!(m.error.is_none(), "{:?}", m.error);
+        for f in ["empty", "moves", "moves/deeper"] {
+            assert!(m.is_folder(f), "{f} imported");
+        }
+        m.step(&store, true);
+        assert!(m.error.is_none(), "{:?}", m.error);
+        for f in ["empty", "moves", "moves/deeper"] {
+            assert!(!m.is_folder(f), "{f} undone");
+        }
+        for t in ["moves/zig", "top"] {
+            assert!(store.find(&id(t)).unwrap().is_none(), "{t} undone");
+        }
+        m.step(&store, false);
+        assert!(
+            m.is_folder("moves/deeper") && m.is_folder("empty"),
+            "redone"
+        );
+        assert!(store.find(&id("moves/zig")).unwrap().is_some(), "redone");
+
+        // Only folders: before, Undo had nothing to remove.
+        let only = root.join("only");
+        std::fs::create_dir_all(only.join("a/b")).unwrap();
+        m.import(&store, &only);
+        m.step(&store, true);
+        assert!(!m.is_folder("a") && !m.is_folder("a/b"));
         let _ = std::fs::remove_dir_all(root);
     }
 

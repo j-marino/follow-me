@@ -6,7 +6,6 @@
 
 use std::time::{Duration, Instant};
 
-/// Frames a second, at most, with a software renderer.
 const CALM_FPS: u64 = 30;
 /// While a button's held, so drags and drawing keep up with the mouse.
 const DRAG_FPS: u64 = 60;

@@ -1,9 +1,8 @@
-//! Input through follow-me-input, the helper that's approved when follow-me
-//! starts, so that your account needn't be in the `input` group. See
-//! LINUX_INPUT_PLAN.md.
+//! Input through follow-me-input, the helper approved through pkexec when
+//! follow-me starts, so your account needn't be in the `input` group.
 
 use anyhow::{bail, Context, Result};
-use follow_core::event::{mono_us, CapturedEvent, InputEvent, MouseButton};
+use follow_core::event::{mono_us, CapturedEvent, InputEvent};
 use follow_core::hotkey::Hotkeys;
 use follow_core::keys::Key;
 use follow_core::player::Injector;
@@ -19,24 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// Where the install script puts it.
 const INSTALLED: [&str; 2] = [
     "/usr/local/libexec/follow-me-input",
     "/usr/libexec/follow-me-input",
 ];
+pub const POLICY: &str = "/usr/share/polkit-1/actions/org.followme.input.policy";
 /// Long enough to read the prompt and type a password.
 const APPROVAL: Duration = Duration::from_secs(120);
 
-const BUTTONS: [(u16, MouseButton); 5] = [
-    (0x110, MouseButton::Left),
-    (0x111, MouseButton::Right),
-    (0x112, MouseButton::Middle),
-    (0x113, MouseButton::Back),
-    (0x114, MouseButton::Forward),
-];
-
-/// The helper's path, if it's installed. `FOLLOW_ME_INPUT_HELPER` names one to
-/// start directly instead of through pkexec, for tests.
+/// `FOLLOW_ME_INPUT_HELPER` names one to start without pkexec, for tests.
 pub fn installed() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FOLLOW_ME_INPUT_HELPER") {
         return Some(PathBuf::from(path));
@@ -48,7 +38,7 @@ struct Client {
     writer: Mutex<UnixStream>,
     listeners: Mutex<Vec<Sender<CapturedEvent>>>,
     alive: AtomicBool,
-    /// What it was last told, so a change is only sent once.
+    /// What it was last told, so only changes are sent.
     mode: Mutex<(Mode, Option<follow_input::Hotkeys>)>,
     _child: Mutex<Child>,
 }
@@ -78,7 +68,7 @@ impl Client {
     }
 }
 
-/// The helper, started and approved the first time it's needed.
+/// Started and approved the first time it's needed.
 fn client() -> Result<Arc<Client>> {
     let mut slot = CLIENT.lock().unwrap();
     if let Some(c) = slot.as_ref().filter(|c| c.alive.load(Ordering::SeqCst)) {
@@ -128,13 +118,7 @@ fn client() -> Result<Arc<Client>> {
                 break;
             };
             let event = match reply {
-                Reply::Key { code, down } => match BUTTONS.iter().find(|(c, _)| *c == code) {
-                    Some((_, button)) => Some(InputEvent::Button {
-                        button: *button,
-                        down,
-                    }),
-                    None => Key::from_evdev(code).map(|key| InputEvent::Key { key, down }),
-                },
+                Reply::Key { code, down } => crate::linux::key_event(code, down),
                 Reply::Motion { dx, dy } => Some(InputEvent::MoveRel { dx, dy }),
                 Reply::Wheel { dx, dy } => Some(InputEvent::Wheel { dx, dy }),
                 _ => None,
@@ -148,7 +132,6 @@ fn client() -> Result<Arc<Client>> {
                     .retain(|tx| tx.send(captured).is_ok());
             }
         }
-        // Gone: whoever was listening sees capture stop, so nothing can run.
         listening.alive.store(false, Ordering::SeqCst);
         listening.listeners.lock().unwrap().clear();
     });
@@ -172,7 +155,7 @@ fn codes(hotkeys: &Hotkeys) -> follow_input::Hotkeys {
     }
 }
 
-/// Tells a running helper what follow-me needs to see. Nothing if there's none.
+/// Nothing if the helper isn't running.
 pub fn set_mode(mode: crate::CaptureMode, hotkeys: &Hotkeys) {
     let running = CLIENT
         .lock()
@@ -205,8 +188,7 @@ struct HelperInjector {
 
 pub fn new_injector() -> Result<Box<dyn Injector>> {
     let client = client()?;
-    // An injector exists to play; the helper only sends while playing. The
-    // device is already there, so unlike uinput there's nothing to wait for.
+    // The helper only writes while playing.
     let hotkeys = client.mode.lock().unwrap().1;
     client.set_mode(Mode::Play, hotkeys)?;
     Ok(Box::new(HelperInjector { client }))
@@ -224,13 +206,10 @@ impl Injector for HelperInjector {
                     down,
                 }
             }
-            InputEvent::Button { button, down } => {
-                let (code, _) = BUTTONS
-                    .iter()
-                    .find(|(_, b)| *b == button)
-                    .expect("all buttons are mapped");
-                Request::Key { code: *code, down }
-            }
+            InputEvent::Button { button, down } => Request::Key {
+                code: crate::linux::button_code(button),
+                down,
+            },
             InputEvent::MoveRel { dx, dy } => Request::Motion { dx, dy },
             InputEvent::Wheel { dx: 0, dy: 0 } => return Ok(()),
             InputEvent::Wheel { dx, dy } => Request::Wheel { dx, dy },
@@ -240,12 +219,7 @@ impl Injector for HelperInjector {
     }
 
     fn home(&mut self) -> Result<()> {
-        for _ in 0..60 {
-            self.inject(&InputEvent::MoveRel { dx: -400, dy: -400 })?;
-            thread::sleep(Duration::from_millis(2));
-        }
-        thread::sleep(Duration::from_millis(50));
-        Ok(())
+        crate::linux::home_relative(self)
     }
 
     fn supports_absolute(&self) -> bool {
@@ -257,6 +231,44 @@ impl Injector for HelperInjector {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    fn tool(name: &str) -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/linux/");
+        std::fs::read_to_string(format!("{path}{name}")).unwrap()
+    }
+
+    #[test]
+    fn the_install_scripts_put_things_where_follow_me_looks() {
+        let install = tool("install-input-helper.sh");
+        let uninstall = tool("uninstall-input-helper.sh");
+        let policy = tool("org.followme.input.policy");
+        let helper = INSTALLED[0];
+        assert!(
+            install.contains(&format!("\"$helper\" {helper}\n")),
+            "{helper}"
+        );
+        assert!(policy.contains(&format!(
+            "<annotate key=\"org.freedesktop.policykit.exec.path\">{helper}</annotate>"
+        )));
+        for path in [helper, POLICY, "/etc/modules-load.d/follow-me-input.conf"] {
+            assert!(install.contains(path), "installed: {path}");
+            assert!(uninstall.contains(path), "uninstalled: {path}");
+        }
+        assert!(install.contains("useradd") && uninstall.contains("userdel follow-me-input"));
+    }
+
+    /// Never another session's, SSH's or a background service's password.
+    #[test]
+    fn approval_is_only_at_the_active_desktop_with_your_own_password() {
+        let policy = tool("org.followme.input.policy");
+        for rule in [
+            "<allow_any>no</allow_any>",
+            "<allow_inactive>no</allow_inactive>",
+            "<allow_active>auth_self</allow_active>",
+        ] {
+            assert!(policy.contains(rule), "{rule}");
+        }
+    }
 
     /// Everything here shares one helper, so it's one test.
     #[test]
@@ -308,5 +320,13 @@ mod tests {
                 down: true
             }
         );
+
+        c._child.lock().unwrap().kill().unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).err(),
+            Some(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "when the helper goes, capture stops, so nothing can run"
+        );
+        assert!(!is_running());
     }
 }

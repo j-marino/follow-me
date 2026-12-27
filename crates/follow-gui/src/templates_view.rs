@@ -11,17 +11,17 @@ use follow_core::templates::{
 use std::path::Path;
 use std::sync::Arc;
 
-/// What was chosen in the menu.
+/// Mouse counts per degree offered for turns with no calibration: a start,
+/// to be measured for each game.
+pub(crate) const SUGGESTED_UNITS: f64 = 6.667;
+
 pub enum Pick {
-    /// One that came with follow-me, unchanged, which adds on one click.
     Unchanged(String),
-    /// Any other, which is previewed first.
     Other(String),
     SaveSteps,
     Manage,
 }
 
-/// The menu's tree, as a scan found it when the menu opened.
 #[derive(Default)]
 struct Folder {
     folders: Vec<(String, Folder)>,
@@ -87,8 +87,6 @@ fn describe(problems: &[Problem]) -> String {
     lines.join("\n")
 }
 
-/// The menu of templates. It's read when it opens, and doesn't change under the
-/// pointer while it's open.
 pub fn template_menu(ui: &mut egui::Ui, root: &Path, enabled: bool) -> Option<Pick> {
     let cache = ui.id().with("template-tree");
     let mut pick = None;
@@ -123,7 +121,6 @@ pub fn template_menu(ui: &mut egui::Ui, root: &Path, enabled: bool) -> Option<Pi
         })
     });
     if shown.inner.inner.is_none() {
-        // It's closed, so it's read afresh when it next opens.
         ui.data_mut(|data| data.remove::<Arc<Folder>>(cache));
     }
     pick
@@ -163,8 +160,8 @@ fn folder_ui(ui: &mut egui::Ui, folder: &Folder, pick: &mut Option<Pick>) {
     }
 }
 
-/// A file's name, as a label.
-fn label(name: &str) -> String {
+/// A file's name, or a message, with a capital letter.
+pub(crate) fn label(name: &str) -> String {
     let mut letters = name.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
@@ -172,7 +169,6 @@ fn label(name: &str) -> String {
     }
 }
 
-/// A template being looked at before it's added.
 pub struct Preview {
     pub id: String,
     pub template: Template,
@@ -196,21 +192,21 @@ impl Preview {
         let summary = summary(&installed.template).ok();
         Ok(Preview {
             id: installed.id.as_str().to_string(),
-            units: installed.template.units_per_degree.unwrap_or(6.667),
+            units: installed
+                .template
+                .units_per_degree
+                .unwrap_or(SUGGESTED_UNITS),
             template: installed.template,
             summary,
             error: None,
         })
     }
 
-    /// The calibration to add it with, where the preset hasn't its own.
     pub fn units_for(&self, preset: &Preset) -> Option<f64> {
         (self.template.turns() && preset.units_per_degree.is_none()).then_some(self.units)
     }
 }
 
-/// Everything a template will do, before it's added. It never says a template
-/// is safe: that's for whoever reads it.
 pub fn preview_window(
     ctx: &egui::Context,
     preview: &mut Preview,
@@ -302,7 +298,6 @@ pub fn preview_window(
     answer
 }
 
-/// "Save steps as template…".
 pub struct SaveForm {
     pub name: String,
     pub folder: String,
@@ -311,7 +306,6 @@ pub struct SaveForm {
     /// In an absolute preset, start where the steps before left the pointer.
     pub same_place: bool,
     pub error: Option<String>,
-    /// The name's taken, so Replace is offered.
     pub taken: bool,
 }
 
@@ -343,9 +337,6 @@ impl SaveForm {
     }
 }
 
-/// The chosen steps as a template. In an absolute preset whose chosen steps
-/// have no screen position of their own, `same_place` starts them where the
-/// steps before left the pointer.
 pub fn chosen_template(preset: &Preset, form: &SaveForm) -> anyhow::Result<Template> {
     let mut template = Template::from_preset(preset, |n| form.chosen.get(n - 1) == Some(&true))?;
     template.description = form.description.trim().to_string();
@@ -443,7 +434,6 @@ pub fn save_window(
     answer
 }
 
-/// Saves the form's template. Nothing changes in the preset.
 pub fn save(
     root: &Path,
     preset: &Preset,
@@ -453,7 +443,7 @@ pub fn save(
     let template = chosen_template(preset, form).map_err(|e| format!("{e:#}"))?;
     let text = template.to_toml().map_err(|e| format!("{e:#}"))?;
     let id = Id::parse(&form.id()).map_err(|e| format!("{e:#}"))?;
-    // What's saved must read back, as a preset allows more than a template.
+    // A preset allows more than a template.
     templates::parse(id.as_str(), text.as_bytes()).map_err(|problems| describe(&problems))?;
     let store = TemplateStore::new(root);
     if !replace && store.find(&id).map_err(|e| format!("{e:#}"))?.is_some() {
@@ -479,6 +469,39 @@ mod tests {
             dy: 0.0,
             duration: "100ms".into(),
         }
+    }
+
+    #[test]
+    fn the_preview_never_calls_a_template_safe() {
+        let root = std::env::temp_dir().join(format!("follow-me-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = TemplateStore::new(&root);
+        store.install_starters().unwrap();
+        let ctx = egui::Context::default();
+        let ids: Vec<String> = store
+            .scan(None)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| matches!(e.state, templates::State::Ready { .. }))
+            .map(|e| e.id)
+            .collect();
+        assert!(!ids.is_empty());
+        for id in ids {
+            let mut preview = Preview::load(&root, &id).unwrap();
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    preview_window(ctx, &mut preview, None);
+                });
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        let text = t.galley.text().to_lowercase();
+                        assert!(!text.contains("safe"), "{id}: {text}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

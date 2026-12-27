@@ -58,8 +58,8 @@ fn everything(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 fn broken(store: &TemplateStore) -> Vec<String> {
     let scan = store.scan(None).unwrap();
-    let broken = scan.entries.into_iter();
-    broken
+    scan.entries
+        .into_iter()
         .filter(|e| matches!(e.state, State::Broken(_)))
         .map(|e| e.id)
         .collect()

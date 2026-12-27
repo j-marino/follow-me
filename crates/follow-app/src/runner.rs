@@ -21,9 +21,9 @@ use std::time::Duration;
 pub(crate) const LOCK_POLL: Duration = Duration::from_millis(20);
 /// Where the lock can't be read, there's no point asking that often.
 pub(crate) const UNKNOWN_POLL: Duration = Duration::from_millis(500);
-/// How long one "unlocked" answer allows input for. Longer than a poll, so a
-/// busy computer doesn't let go of held keys.
+/// Several polls long, so a busy computer doesn't let go of held keys.
 const ANSWER_LASTS_US: u64 = 250_000;
+const _: () = assert!(ANSWER_LASTS_US > 5 * LOCK_POLL.as_micros() as u64);
 /// How long a readable lock can go unreadable before the run stops.
 const LOST_US: u64 = 2_000_000;
 
@@ -94,7 +94,7 @@ pub struct RunRequest {
     pub resume: Resume,
     pub resume_after_us: u64,
     pub reverse_input: bool,
-    /// Scheduled runs stop if the lock state can't be determined either.
+    /// An unknown lock state stops the run, as for schedules.
     pub strict_lock: bool,
 }
 
@@ -109,8 +109,6 @@ pub struct RunStatus {
 
 pub struct RunHandle {
     controls: Arc<Controls>,
-    /// Set once the countdown ends. Input before that is the user getting
-    /// ready, not taking over.
     armed: Arc<AtomicBool>,
     countdown: Arc<AtomicU64>,
     on_user_input: OnUserInput,
@@ -152,7 +150,6 @@ impl RunHandle {
         let join = {
             let (controls, armed, countdown) = (controls.clone(), armed.clone(), countdown.clone());
             thread::spawn(move || {
-                // Marks the run finished even if playback panics.
                 struct Finish(Arc<AtomicBool>);
                 impl Drop for Finish {
                     fn drop(&mut self) {
@@ -161,7 +158,6 @@ impl RunHandle {
                 }
                 let _finish = Finish(finished);
 
-                // Nothing is sent, not even homing, before the first answer.
                 let _ = first_answer.recv();
                 if let Some(signal) = controls.stop_signal() {
                     return Ok(not_started(signal));
@@ -204,7 +200,12 @@ impl RunHandle {
         }
     }
 
-    /// Ends a pause, undoing the user's mouse movement first if asked to.
+    fn pause_run(&mut self) {
+        self.detector = ActivityDetector::default();
+        self.moved = (0, 0);
+        self.controls.set_paused(true);
+    }
+
     fn resume_run(&mut self) {
         if self.reverse_input && self.moved != (0, 0) {
             self.controls.request_reversal(-self.moved.0, -self.moved.1);
@@ -218,7 +219,6 @@ impl RunHandle {
 
     /// Handles a physical event. Returns the new paused state if it changed.
     pub fn on_event(&mut self, event: &InputEvent, at_us: u64, hotkeys: &Hotkeys) -> Option<bool> {
-        // "Ignore" means only the panic hotkey does anything.
         let ignoring = self.on_user_input == OnUserInput::Ignore;
         match hotkeys.action(event) {
             Some(HotkeyAction::Panic) => self.stop(StopSignal::Panic),
@@ -228,9 +228,7 @@ impl RunHandle {
                     self.resume_run();
                     return Some(false);
                 }
-                self.detector = ActivityDetector::default();
-                self.moved = (0, 0);
-                self.controls.set_paused(true);
+                self.pause_run();
                 return Some(true);
             }
             Some(HotkeyAction::Record | HotkeyAction::Overlay) => {}
@@ -246,8 +244,7 @@ impl RunHandle {
             None => {
                 let watching = !ignoring && self.armed.load(Ordering::SeqCst);
                 if watching && self.detector.is_activity(event, hotkeys) {
-                    // The kind, so a false trigger can be diagnosed. Never which
-                    // key: under the daemon this goes to the system journal.
+                    // Never which key: under the daemon this goes to the journal.
                     println!("physical input detected: {}", kind_of(event));
                     if self.on_user_input == OnUserInput::Abort {
                         self.stop(StopSignal::UserInput);
@@ -282,9 +279,7 @@ impl RunHandle {
     /// Sets the paused state directly, as a GUI button does.
     pub fn set_paused(&mut self, paused: bool) {
         if paused {
-            self.detector = ActivityDetector::default();
-            self.moved = (0, 0);
-            self.controls.set_paused(true);
+            self.pause_run();
         } else {
             self.resume_run();
         }
@@ -307,8 +302,6 @@ impl RunHandle {
         self.join.is_finished()
     }
 
-    /// Waits for the run to end. A panic in playback becomes a failed report;
-    /// held input was already released while unwinding.
     pub fn finish(self) -> Result<RunReport> {
         match self.join.join() {
             Ok(result) => result,
@@ -343,6 +336,12 @@ mod tests {
         InputEvent::Key {
             key: k(key),
             down: true,
+        }
+    }
+    fn release(key: &str) -> InputEvent {
+        InputEvent::Key {
+            key: k(key),
+            down: false,
         }
     }
 
@@ -419,6 +418,15 @@ mod tests {
                 begin.elapsed() < Duration::from_secs(5),
                 "playback never started"
             );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Waits for the player's thread, rather than guessing how long it takes.
+    fn wait_until(inj: &Shared, what: &str, done: impl Fn(&[InputEvent]) -> bool) {
+        let begin = Instant::now();
+        while !done(&inj.0.lock().unwrap().log) {
+            assert!(begin.elapsed() < Duration::from_secs(5), "never {what}");
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -586,6 +594,42 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_in_playback_lets_go_and_fails_the_run() {
+        #[derive(Clone, Default)]
+        struct Panicky(Shared);
+        impl Injector for Panicky {
+            fn inject(&mut self, e: &InputEvent) -> Result<()> {
+                assert!(!matches!(e, InputEvent::MoveRel { .. }), "a bug");
+                self.0.inject(e)
+            }
+            fn home(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn supports_absolute(&self) -> bool {
+                false
+            }
+        }
+        let mut req = request(false, false, 0);
+        req.recording.events.insert(
+            1,
+            TimedEvent {
+                t: 1_000,
+                event: InputEvent::MoveRel { dx: 1, dy: 0 },
+            },
+        );
+        let inj = Panicky::default();
+        let copy = inj.clone();
+        let h = RunHandle::spawn(
+            req,
+            move || Ok(Box::new(copy) as Box<dyn Injector>),
+            || LockState::Unlocked,
+        );
+        let err = h.finish().unwrap_err();
+        assert!(err.to_string().contains("panicked"), "{err}");
+        assert_released(&inj.0);
+    }
+
+    #[test]
     fn what_is_printed_about_input_is_the_same_for_every_key() {
         assert_eq!(kind_of(&press("KeyH")), "a key");
         assert_eq!(kind_of(&press("KeyH")), kind_of(&press("Digit2")));
@@ -689,9 +733,13 @@ mod tests {
         // This move trips the pause, so it counts too.
         h.on_event(&InputEvent::MoveRel { dx: 30, dy: 5 }, 1000, &hotkeys());
         h.on_event(&InputEvent::MoveRel { dx: 70, dy: -25 }, 2000, &hotkeys());
-        thread::sleep(Duration::from_millis(30));
+        wait_until(&inj, "let go of W", |log| {
+            log.last() == Some(&release("KeyW"))
+        });
         assert!(h.tick(500_000));
-        thread::sleep(Duration::from_millis(60));
+        wait_until(&inj, "pressed W again", |log| {
+            log.last() == Some(&press("KeyW"))
+        });
         assert_eq!(net_motion(&inj), (-100, 20));
         assert_eq!(
             inj.0.lock().unwrap().log.last(),

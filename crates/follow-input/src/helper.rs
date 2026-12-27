@@ -1,10 +1,9 @@
-//! The helper itself. As root it only opens /dev/uinput and makes the virtual
-//! device, then it becomes the `follow-me-input` user, whose one extra group is
-//! `input`, with no capabilities, `no_new_privs` and no core dumps.
+//! As root the helper only makes the virtual device, then becomes the
+//! `follow-me-input` user (extra group `input`, `no_new_privs`, no core dumps).
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, EventType, KeyCode, RelativeAxisCode};
-use follow_input::{Gate, Outcome, Physical, Reply, Request, FRAME};
+use follow_input::{Gate, Outcome, Physical, Reply, Request, DEVICE_NAME, FRAME};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::File;
@@ -17,14 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The device follow-me plays through. Capture skips it by its path, not its
-/// name, as anything can take a name.
-const DEVICE_NAME: &str = "follow-me virtual input";
 const RUN_AS: &str = "follow-me-input";
 const RESCAN: Duration = Duration::from_secs(2);
-/// How often the lock and session are checked, as follow-me does.
 const SESSION_CHECK: Duration = Duration::from_millis(20);
-/// Keys the virtual device has: every ordinary key, and the five buttons.
 const LAST_KEY: u16 = 248;
 const BUTTONS: [u16; 5] = [0x110, 0x111, 0x112, 0x113, 0x114];
 
@@ -60,34 +54,27 @@ pub fn run() -> ExitCode {
         let requester: Option<u32> = std::env::var("PKEXEC_UID")
             .ok()
             .and_then(|v| v.parse().ok());
-        let made = match make_device() {
+        let (made, own) = match make_device() {
             Ok(made) => made,
             Err(e) => return fail(&format!("can't make the virtual device: {e}")),
         };
-        let own: HashSet<PathBuf> = made.1;
         if let Err(e) = drop_privileges() {
             return fail(&format!("can't give up root: {e}"));
         }
-        device = Some(made.0);
+        device = Some(made);
         watch_devices(tx.clone(), own);
         watch_session(tx.clone(), requester);
     }
 
-    // Requests from follow-me. Anything that isn't a whole, valid frame ends it.
     let from_app = tx.clone();
     thread::spawn(move || {
         let mut bytes = [0u8; FRAME];
-        loop {
-            if input.read_exact(&mut bytes).is_err() {
+        while input.read_exact(&mut bytes).is_ok() {
+            let Some(r) = Request::decode(&bytes) else {
                 break;
-            }
-            match Request::decode(&bytes) {
-                Some(r) => {
-                    if from_app.send(Event::Request(r)).is_err() {
-                        return;
-                    }
-                }
-                None => break,
+            };
+            if from_app.send(Event::Request(r)).is_err() {
+                return;
             }
         }
         let _ = from_app.send(Event::Closed);
@@ -100,18 +87,13 @@ pub fn run() -> ExitCode {
         replies.iter().all(|r| out.write_all(&r.encode()).is_ok()) && out.flush().is_ok()
     };
     let apply = |out: Outcome, device: &mut Option<VirtualDevice>| -> bool {
-        for p in &out.writes {
-            match device {
-                Some(d) => {
-                    if write(d, *p).is_err() {
-                        return false;
-                    }
-                }
-                None => {
-                    if !send(&[Reply::FakeSent(*p)]) {
-                        return false;
-                    }
-                }
+        for &p in &out.writes {
+            let written = match device {
+                Some(d) => write(d, p).is_ok(),
+                None => send(&[Reply::FakeSent(p)]),
+            };
+            if !written {
+                return false;
             }
         }
         send(&out.replies) && !out.close
@@ -128,7 +110,6 @@ pub fn run() -> ExitCode {
             break;
         }
     }
-    // Whatever's held goes up before it exits.
     let out = gate.request(Request::ReleaseAll, 0, fake);
     apply(out, &mut device);
     ExitCode::SUCCESS
@@ -141,8 +122,7 @@ fn raw(kind: EventType, code: u16, value: i32) -> evdev::InputEvent {
 fn write(device: &mut VirtualDevice, p: Physical) -> std::io::Result<()> {
     let events = match p {
         Physical::Key { code, down } => {
-            // Only what the device was made with.
-            if !(code <= LAST_KEY || BUTTONS.contains(&code)) {
+            if !device_has(code) {
                 return Ok(());
             }
             vec![raw(EventType::KEY, code, i32::from(down))]
@@ -159,13 +139,18 @@ fn write(device: &mut VirtualDevice, p: Physical) -> std::io::Result<()> {
     device.emit(&events)
 }
 
+fn device_keys() -> impl Iterator<Item = u16> {
+    (1..=LAST_KEY).chain(BUTTONS)
+}
+
+fn device_has(code: u16) -> bool {
+    device_keys().any(|c| c == code)
+}
+
 /// The virtual device, and the device files it appears as.
 fn make_device() -> std::io::Result<(VirtualDevice, HashSet<PathBuf>)> {
     let mut keys = AttributeSet::<KeyCode>::new();
-    for code in 1..=LAST_KEY {
-        keys.insert(KeyCode::new(code));
-    }
-    for code in BUTTONS {
+    for code in device_keys() {
         keys.insert(KeyCode::new(code));
     }
     let mut axes = AttributeSet::<RelativeAxisCode>::new();
@@ -223,7 +208,6 @@ fn drop_privileges() -> Result<(), String> {
         {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        // Root can't be had back.
         if libc::setuid(0) == 0 || libc::geteuid() == 0 {
             return Err("still root".into());
         }
@@ -231,7 +215,7 @@ fn drop_privileges() -> Result<(), String> {
     Ok(())
 }
 
-/// Keyboards and relative pointers, not our own device.
+/// Keyboards and relative pointers.
 fn wanted(device: &Device) -> bool {
     let keys = device.supported_keys();
     let keyboard = keys.is_some_and(|k| k.contains(KeyCode::KEY_A) || k.contains(KeyCode::KEY_F12));
@@ -242,6 +226,7 @@ fn wanted(device: &Device) -> bool {
     keyboard || mouse
 }
 
+/// Skips our own device by its path, not its name: anything can take a name.
 fn watch_devices(tx: Sender<Event>, own: HashSet<PathBuf>) {
     let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     thread::spawn(move || loop {
@@ -262,7 +247,6 @@ fn watch_devices(tx: Sender<Event>, own: HashSet<PathBuf>) {
     });
 }
 
-/// One device until it goes, with each report's motion as one event.
 fn read(mut device: Device, tx: &Sender<Event>) {
     let (mut dx, mut dy, mut wx, mut wy) = (0, 0, 0, 0);
     loop {
@@ -320,8 +304,6 @@ fn read(mut device: Device, tx: &Sender<Event>) {
     }
 }
 
-/// Pauses everything while the requester's session is locked or isn't the
-/// active one, so one person's helper never reads the next person's typing.
 fn watch_session(tx: Sender<Event>, requester: Option<u32>) {
     thread::spawn(move || {
         let Ok(bus) = zbus::blocking::Connection::system() else {
@@ -342,7 +324,6 @@ fn watch_session(tx: Sender<Event>, requester: Option<u32>) {
     });
 }
 
-/// Whether the session follow-me runs in is locked or in the background.
 /// `None` where logind can't say.
 fn session_paused(bus: &zbus::blocking::Connection, requester: Option<u32>) -> Option<bool> {
     let manager = zbus::blocking::Proxy::new(
@@ -365,12 +346,43 @@ fn session_paused(bus: &zbus::blocking::Connection, requester: Option<u32>) -> O
     .ok()?;
     let active: bool = session.get_property("Active").ok()?;
     let locked: bool = session.get_property("LockedHint").ok()?;
-    if let Some(uid) = requester {
-        let (owner, _): (u32, zbus::zvariant::OwnedObjectPath) =
-            session.get_property("User").ok()?;
-        if owner != uid {
-            return Some(true);
+    let owner = match requester {
+        Some(_) => {
+            let (owner, _): (u32, zbus::zvariant::OwnedObjectPath) =
+                session.get_property("User").ok()?;
+            Some(owner)
         }
+        None => None,
+    };
+    Some(paused(active, locked, owner, requester))
+}
+
+fn paused(active: bool, locked: bool, owner: Option<u32>, requester: Option<u32>) -> bool {
+    !active || locked || owner != requester
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_requesters_active_unlocked_session_reads_and_writes() {
+        assert!(!paused(true, false, Some(1000), Some(1000)));
+        assert!(!paused(true, false, None, None));
+        assert!(paused(true, true, Some(1000), Some(1000)), "locked");
+        assert!(
+            paused(false, false, Some(1000), Some(1000)),
+            "in the background"
+        );
+        assert!(
+            paused(true, false, Some(1001), Some(1000)),
+            "another person's session"
+        );
     }
-    Some(!active || locked)
+
+    #[test]
+    fn the_device_writes_only_keys_it_was_made_with() {
+        assert!(device_has(30) && device_has(LAST_KEY) && device_has(follow_input::BTN_LEFT));
+        assert!(!device_has(0) && !device_has(LAST_KEY + 1) && !device_has(0x2ff));
+    }
 }
