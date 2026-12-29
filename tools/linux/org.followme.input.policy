@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- follow-me's input helper. Your own password, only at the desktop you're
+     using: never for another session, SSH or a background service. -->
+<policyconfig>
+  <vendor>follow-me</vendor>
+  <action id="org.followme.input">
+    <description>Let follow-me read and send keyboard and mouse input</description>
+    <message>follow-me wants to read and send keyboard and mouse input until it closes. Only allow this if you've just started follow-me.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/follow-me-input</annotate>
+  </action>
+</policyconfig>

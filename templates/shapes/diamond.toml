@@ -1,0 +1,14 @@
+format = 1
+description = "A diamond 240 by 300, drawn from its top corner, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2564ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 120, dy = 150, duration = "641ms" },
+    { action = "line", dx = -120, dy = 150, duration = "641ms" },
+    { action = "line", dx = -120, dy = -150, duration = "641ms" },
+    { action = "line", dx = 120, dy = -150, duration = "641ms" },
+  ] },
+]

@@ -26,8 +26,7 @@ pub fn default_store() -> Result<PresetStore> {
 const LOG_TAIL_LINES: usize = 500;
 static LOG_TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
-/// Prints a message and adds it to `runs.log`, so unattended runs can be
-/// checked afterwards.
+/// Also to `runs.log`, so unattended runs can be checked afterwards.
 pub fn log_line(store: &PresetStore, message: &str) {
     println!("{message}");
     let line = format!(
@@ -51,12 +50,11 @@ pub fn log_line(store: &PresetStore, message: &str) {
     }
 }
 
-/// The most recent log lines from this session.
 pub fn recent_log() -> Vec<String> {
     LOG_TAIL.lock().unwrap().iter().cloned().collect()
 }
 
-/// Logs how a run ended. Returns false if it failed.
+/// False if the run failed.
 pub fn log_report(store: &PresetStore, name: &str, report: Result<RunReport>) -> bool {
     match report {
         Ok(r) => {
@@ -81,7 +79,6 @@ pub fn log_report(store: &PresetStore, name: &str, report: Result<RunReport>) ->
     }
 }
 
-/// Loads everything needed to play a preset.
 pub fn request_for(store: &PresetStore, name: &str, scheduled: bool) -> Result<RunRequest> {
     let preset = store.load(name)?;
     Ok(RunRequest {

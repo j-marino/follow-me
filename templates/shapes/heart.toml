@@ -1,0 +1,12 @@
+format = 1
+description = "A heart, drawn from the dip at its top, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "4000ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "curve", dx = 0, dy = 220, c1x = 190, c1y = -120, c2x = 150, c2y = 120, duration = "2000ms" },
+    { action = "curve", dx = 0, dy = -220, c1x = -150, c1y = -100, c2x = -190, c2y = -340, duration = "2000ms" },
+  ] },
+]

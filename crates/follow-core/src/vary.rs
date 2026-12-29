@@ -1,9 +1,5 @@
-//! Small random variation around the base values.
-//!
-//! Every variation is an offset from the original value, not a change to it.
-//! That is what stops it adding up: times stay anchored to the loop's schedule,
-//! and the mouse wanders around its exact path and returns to it by the end of
-//! each loop.
+//! Small random variation around the base values: each is an offset from the
+//! original value, not a change to it, so it can't add up.
 
 use crate::event::{InputEvent, TimedEvent};
 use serde::{Deserialize, Serialize};
@@ -73,8 +69,6 @@ pub fn apply(events: &[TimedEvent], config: &VaryConfig, rng: &mut Rng) -> Vec<T
     out
 }
 
-/// Keeps events in order and inside the loop, so a release can't overtake its
-/// press and a loop can't run into the next.
 fn vary_timing(events: &mut [TimedEvent], limit_us: u64, rng: &mut Rng) {
     let Some(end) = events.last().map(|e| e.t) else {
         return;
@@ -88,8 +82,8 @@ fn vary_timing(events: &mut [TimedEvent], limit_us: u64, rng: &mut Rng) {
     }
 }
 
-/// Each move is sent as its exact value plus the change in a bounded offset.
-/// The last move takes the offset back to zero, so the loop's total is exact.
+/// Each move gets the change in a bounded offset, which the last move takes
+/// back to zero.
 fn vary_mouse(events: &mut [TimedEvent], limit: u32, rng: &mut Rng) {
     let last_move = events
         .iter()

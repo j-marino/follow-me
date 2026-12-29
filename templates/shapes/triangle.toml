@@ -1,0 +1,13 @@
+format = 1
+description = "A triangle with equal sides, drawn from its top corner, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2423ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 121, dy = 210, duration = "808ms" },
+    { action = "line", dx = -242, dy = 0, duration = "807ms" },
+    { action = "line", dx = 121, dy = -210, duration = "808ms" },
+  ] },
+]

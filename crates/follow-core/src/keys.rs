@@ -125,6 +125,19 @@ keys![
     ("NumpadDecimal", 99, 83, 0x53, false),
     ("IntlBackslash", 100, 86, 0x56, false),
     ("ContextMenu", 101, 127, 0x5D, true),
+    // Keyboards rarely have these, but mice and macro pads send them.
+    ("F13", 104, 183, 0x64, false),
+    ("F14", 105, 184, 0x65, false),
+    ("F15", 106, 185, 0x66, false),
+    ("F16", 107, 186, 0x67, false),
+    ("F17", 108, 187, 0x68, false),
+    ("F18", 109, 188, 0x69, false),
+    ("F19", 110, 189, 0x6A, false),
+    ("F20", 111, 190, 0x6B, false),
+    ("F21", 112, 191, 0x6C, false),
+    ("F22", 113, 192, 0x6D, false),
+    ("F23", 114, 193, 0x6E, false),
+    ("F24", 115, 194, 0x76, false),
     ("ControlLeft", 224, 29, 0x1D, false),
     ("ShiftLeft", 225, 42, 0x2A, false),
     ("AltLeft", 226, 56, 0x38, false),
@@ -154,6 +167,57 @@ impl Key {
         KEYS.iter()
             .find(|k| k.scan == scan && k.ext == ext)
             .map(|k| Key(k.hid))
+    }
+}
+
+/// Keys held, in fixed space, as the Windows hooks keep it and they mustn't
+/// allocate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeySet([u64; 4]);
+
+const _: () = {
+    let mut i = 0;
+    while i < KEYS.len() {
+        assert!(KEYS[i].hid < 256, "KeySet holds codes under 256");
+        i += 1;
+    }
+};
+
+impl KeySet {
+    pub const fn new() -> Self {
+        KeySet([0; 4])
+    }
+
+    fn slot(key: Key) -> Option<(usize, u64)> {
+        let i = usize::from(key.0);
+        (i < 256).then(|| (i / 64, 1 << (i % 64)))
+    }
+
+    /// Whether it wasn't there before: always, for a key outside the table.
+    pub fn insert(&mut self, key: Key) -> bool {
+        let Some((word, bit)) = Self::slot(key) else {
+            return true;
+        };
+        let new = self.0[word] & bit == 0;
+        self.0[word] |= bit;
+        new
+    }
+
+    pub fn remove(&mut self, key: Key) -> bool {
+        let Some((word, bit)) = Self::slot(key) else {
+            return true;
+        };
+        let had = self.0[word] & bit != 0;
+        self.0[word] &= !bit;
+        had
+    }
+
+    pub fn contains(&self, key: Key) -> bool {
+        Self::slot(key).is_some_and(|(word, bit)| self.0[word] & bit != 0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Key> + '_ {
+        (0..256u16).map(Key).filter(|&k| self.contains(k))
     }
 }
 
@@ -197,6 +261,23 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn every_key_fits_a_key_set() {
+        assert!(KEYS.iter().all(|k| k.hid < 256));
+        let mut set = KeySet::new();
+        for k in KEYS {
+            assert!(set.insert(Key(k.hid)), "{}", k.name);
+            assert!(!set.insert(Key(k.hid)), "{} again", k.name);
+        }
+        assert_eq!(set.iter().count(), KEYS.len());
+        for k in KEYS {
+            assert!(set.remove(Key(k.hid)));
+            assert!(!set.remove(Key(k.hid)));
+        }
+        assert_eq!(set, KeySet::new());
+        assert!(set.insert(Key(300)) && set.insert(Key(300)) && set.remove(Key(300)));
+    }
+
+    #[test]
     fn table_has_no_duplicate_ids() {
         let mut names = HashSet::new();
         let mut hids = HashSet::new();
@@ -224,7 +305,7 @@ mod tests {
     fn non_extended_scancodes_match_evdev() {
         // Linux key codes below 89 are the PC set-1 scancodes, which gives an
         // independent check on both columns.
-        for k in KEYS.iter().filter(|k| !k.ext) {
+        for k in KEYS.iter().filter(|k| !k.ext && k.evdev < 89) {
             assert_eq!(k.scan, k.evdev, "{}", k.name);
         }
     }
@@ -239,5 +320,9 @@ mod tests {
         let w = Key::from_name("KeyW").unwrap().info().unwrap();
         assert_eq!((w.hid, w.evdev, w.scan), (26, 17, 0x11));
         assert_eq!(Key::from_scan(0x45, true), Key::from_name("NumLock"));
+        let f13 = Key::from_name("F13").unwrap().info().unwrap();
+        assert_eq!((f13.hid, f13.evdev, f13.scan), (104, 183, 0x64));
+        let f24 = Key::from_name("F24").unwrap().info().unwrap();
+        assert_eq!((f24.hid, f24.evdev, f24.scan), (115, 194, 0x76));
     }
 }

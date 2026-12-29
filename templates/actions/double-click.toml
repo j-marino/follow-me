@@ -1,0 +1,16 @@
+format = 1
+description = "Two quick left clicks"
+
+[[steps]]
+action = "tap"
+buttons = ["left"]
+hold = "30ms"
+
+[[steps]]
+action = "wait"
+duration = "60ms"
+
+[[steps]]
+action = "tap"
+buttons = ["left"]
+hold = "30ms"

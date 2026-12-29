@@ -1,10 +1,12 @@
 [workspace]
-resolver = "2"
-members = ["crates/follow-core", "crates/follow-backend", "crates/follow-app", "crates/follow-cli", "crates/follow-gui"]
+# 3 also stops `cargo update` picking dependencies that need a newer Rust.
+resolver = "3"
+members = ["crates/follow-core", "crates/follow-backend", "crates/follow-app", "crates/follow-cli", "crates/follow-gui", "crates/follow-input"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -12,3 +14,7 @@ chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+
+[workspace.lints.clippy]
+# clippy.toml lists the calls; saves must be atomic.
+disallowed_methods = "deny"

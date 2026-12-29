@@ -1,0 +1,14 @@
+format = 1
+description = "A square with sides of 200, drawn from its top-left corner, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "2668ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 200, dy = 0, duration = "667ms" },
+    { action = "line", dx = 0, dy = 200, duration = "667ms" },
+    { action = "line", dx = -200, dy = 0, duration = "667ms" },
+    { action = "line", dx = 0, dy = -200, duration = "667ms" },
+  ] },
+]

@@ -1,0 +1,11 @@
+format = 1
+description = "Alt+Tab, then a moment for the window to appear"
+
+[[steps]]
+action = "tap"
+keys = ["AltLeft", "Tab"]
+hold = "50ms"
+
+[[steps]]
+action = "wait"
+duration = "500ms"

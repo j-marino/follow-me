@@ -1,0 +1,12 @@
+format = 1
+description = "Two circles 160 across, drawn one above the other from where they meet, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "4000ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "circle", radius = 80, start_degrees = 90, clockwise = false, duration = "2s" },
+    { action = "circle", radius = 80, start_degrees = -90, duration = "2s" },
+  ] },
+]

@@ -42,6 +42,24 @@ pub enum InputEvent {
     },
 }
 
+impl InputEvent {
+    /// Does nothing but mark where a script ends, as the player takes a loop's
+    /// length from its last event. It's a scroll of nothing because that, unlike a
+    /// move of nothing, survives both mouse modes and Remove mouse movement.
+    pub const END_MARKER: InputEvent = InputEvent::Wheel { dx: 0, dy: 0 };
+
+    pub fn is_end_marker(&self) -> bool {
+        *self == Self::END_MARKER
+    }
+
+    pub fn is_motion(&self) -> bool {
+        matches!(
+            self,
+            InputEvent::MoveRel { .. } | InputEvent::MoveAbs { .. }
+        )
+    }
+}
+
 /// An event `t` microseconds after the start of a recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimedEvent {
@@ -55,6 +73,19 @@ pub struct TimedEvent {
 pub struct CapturedEvent {
     pub at_us: u64,
     pub event: InputEvent,
+    /// Set on a hub combination's trigger, press and release, with the
+    /// mapping's id. Such events are the hub's, never a recording's or a run's.
+    pub hub: Option<u16>,
+}
+
+impl CapturedEvent {
+    pub fn new(at_us: u64, event: InputEvent) -> Self {
+        CapturedEvent {
+            at_us,
+            event,
+            hub: None,
+        }
+    }
 }
 
 /// Microseconds on a process-wide monotonic clock.

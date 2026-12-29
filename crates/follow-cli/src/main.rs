@@ -1,8 +1,10 @@
+mod templates;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use follow_app::controller::Controller;
 use follow_app::runner::RunHandle;
-use follow_app::session::RecordSession;
+use follow_app::session::{RecordSession, CUT_SHORT, LOCK_UNKNOWN};
 use follow_app::{log_report, request_for};
 use follow_backend::CheckStatus;
 use follow_core::duration::parse_us;
@@ -11,6 +13,7 @@ use follow_core::event::{CapturedEvent, InputEvent, MouseButton};
 use follow_core::hotkey::HotkeyAction;
 use follow_core::player::{play, Clock, Controls, Injector, Repeat, StopSignal, VirtualClock};
 use follow_core::preset::{create_private, ChainItem, MouseMode, Preset, PresetStore};
+use follow_core::timeops::{self, Join};
 use follow_core::trace::{Placement, TraceOptions};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -143,7 +146,17 @@ enum Command {
         #[arg(long, value_parser = parse_position)]
         at: Option<(i32, i32)>,
     },
-    /// Run global hotkeys and schedules in the background
+    /// Write, check and manage templates: ready-made math steps, kept as files
+    Templates {
+        #[command(subcommand)]
+        command: templates::TemplatesCommand,
+    },
+    /// The hub: combinations that play presets from any window
+    Hub {
+        #[command(subcommand)]
+        command: HubCommand,
+    },
+    /// Run global hotkeys, the hub and schedules in the background
     Daemon {
         /// The preset the record and play hotkeys act on
         #[arg(long)]
@@ -155,6 +168,115 @@ enum Command {
         #[arg(long)]
         uninstall: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum HubCommand {
+    /// List the combinations and what they play
+    List,
+    /// Make a combination play a preset, e.g. `hub add Ctrl+Alt+1 farm`
+    Add {
+        combo: String,
+        preset: String,
+        /// Use the preset's countdown, rather than starting once it's let go
+        #[arg(long)]
+        countdown: bool,
+        /// Stop another preset that's playing, rather than doing nothing
+        #[arg(long)]
+        replace: bool,
+        /// Let the focused window see the key or button too
+        #[arg(long)]
+        pass_through: bool,
+    },
+    /// Remove a combination
+    Rm { combo: String },
+    /// Check every combination; exits 1 if any can't be used
+    Check,
+    /// Turn the hub on
+    On,
+    /// Turn the hub off
+    Off,
+}
+
+fn cmd_hub(store: &PresetStore, command: HubCommand) -> Result<bool> {
+    use follow_core::hub::{check, Combo, Countdown, DuringRun, Mapping, Verdict};
+    let (mut hub, problems) = store.hub()?;
+    for p in &problems {
+        eprintln!("hub.toml: {p}");
+    }
+    let hotkeys = store.hotkeys()?;
+    let parse = |s: &str| {
+        s.parse::<Combo>()
+            .map_err(|e| anyhow::anyhow!("{s:?}: {e}"))
+    };
+    match command {
+        HubCommand::List => {
+            println!("hub {}", if hub.on { "on" } else { "off" });
+            for m in &hub.mappings {
+                let shown = m.combo().map_or(m.combo.clone(), |c| c.friendly());
+                let off = if m.enabled { "" } else { " (disabled)" };
+                println!("{shown} -> {}{off}", m.preset);
+            }
+        }
+        HubCommand::Add {
+            combo,
+            preset,
+            countdown,
+            replace,
+            pass_through,
+        } => {
+            let combo = parse(&combo)?;
+            if !store.exists(&preset)? {
+                bail!("no preset named {preset:?}");
+            }
+            let others: Vec<(Combo, String)> = hub
+                .mappings
+                .iter()
+                .filter(|m| m.enabled)
+                .filter_map(|m| Some((m.combo().ok()?, m.preset.clone())))
+                .collect();
+            match check(&combo, &hotkeys, &others) {
+                Verdict::Refused(why) => bail!("{} can't be used: {why}", combo.friendly()),
+                Verdict::Warn(why) => eprintln!("note: {why}"),
+                Verdict::Ok => {}
+            }
+            let mut m = Mapping::new(&combo.to_string(), &preset);
+            if countdown {
+                m.countdown = Countdown::Preset;
+            }
+            if replace {
+                m.during_run = DuringRun::Replace;
+            }
+            m.pass_through = pass_through;
+            hub.mappings.push(m);
+            store.save_hub(&hub)?;
+            println!("{} plays {preset}", combo.friendly());
+            if !hub.on {
+                println!("the hub is off: `follow-me hub on` turns it on");
+            }
+        }
+        HubCommand::Rm { combo } => {
+            let combo = parse(&combo)?;
+            let before = hub.mappings.len();
+            hub.mappings.retain(|m| m.combo() != Ok(combo));
+            if hub.mappings.len() == before {
+                bail!("no mapping uses {}", combo.friendly());
+            }
+            store.save_hub(&hub)?;
+        }
+        HubCommand::Check => {
+            let (_, skipped) = hub.table(&hotkeys, |p| store.exists(p).unwrap_or(false));
+            for s in &skipped {
+                println!("can't be used: {s}");
+            }
+            return Ok(skipped.is_empty() && problems.is_empty());
+        }
+        HubCommand::On | HubCommand::Off => {
+            hub.on = matches!(command, HubCommand::On);
+            store.save_hub(&hub)?;
+        }
+    }
+    Ok(true)
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -242,7 +364,7 @@ fn cmd_play(
         return Ok(true);
     }
 
-    // Refuse to run without capture, as there would be no panic stop.
+    // Without capture there's no panic stop (`play_refuses_to_run_without_input_capture`).
     let hotkeys = store.hotkeys()?;
     let rx = start_capture_channel()?;
     println!(
@@ -255,6 +377,7 @@ fn cmd_play(
             limit as f64 / 1e6
         );
     }
+    follow_backend::set_capture_mode(follow_backend::CaptureMode::Play, &hotkeys);
     let mut handle = RunHandle::spawn(
         request,
         follow_backend::new_injector,
@@ -323,7 +446,12 @@ fn cmd_record(store: &PresetStore, name: &str, mouse: Option<MouseArg>) -> Resul
             Err(RecvTimeoutError::Disconnected) => bail!("input capture stopped"),
         }
     }
-    let mut session = RecordSession::start(store, name, &preset, hotkeys)?;
+    let mut session =
+        RecordSession::start(store, name, &preset, hotkeys, follow_backend::lock_state)?;
+    follow_backend::set_capture_mode(follow_backend::CaptureMode::Record, &hotkeys);
+    if !session.can_tell_when_locked() {
+        println!("{LOCK_UNKNOWN}");
+    }
     println!(
         "● REC  press {} to save, {} to cancel",
         hotkeys.record, hotkeys.panic
@@ -342,7 +470,7 @@ fn cmd_record(store: &PresetStore, name: &str, mouse: Option<MouseArg>) -> Resul
                     println!("cancelled; any existing recording was kept");
                     return Ok(());
                 }
-                _ => session.feed(&c)?,
+                _ => session.feed(&c),
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -350,9 +478,20 @@ fn cmd_record(store: &PresetStore, name: &str, mouse: Option<MouseArg>) -> Resul
                 bail!("input capture stopped");
             }
         }
+        match session.poll() {
+            Ok(false) => {}
+            Ok(true) => break,
+            Err(e) => {
+                session.cancel();
+                return Err(e);
+            }
+        }
     }
-    let count = session.finish()?;
-    println!("saved {count} events to preset {name}");
+    let saved = session.finish()?;
+    if saved.cut_short {
+        println!("recording {CUT_SHORT}");
+    }
+    println!("saved {} events to preset {name}", saved.count);
     Ok(())
 }
 
@@ -377,7 +516,7 @@ fn cmd_show(store: &PresetStore, name: &str) -> Result<()> {
                 count(|e| matches!(e, InputEvent::Key { .. })),
                 count(|e| matches!(e, InputEvent::Button { .. })),
                 count(|e| matches!(e, InputEvent::MoveRel { .. } | InputEvent::MoveAbs { .. })),
-                count(|e| matches!(e, InputEvent::Wheel { .. })),
+                count(|e| matches!(e, InputEvent::Wheel { .. }) && !e.is_end_marker()),
                 r.header.os,
                 if r.header.homed { ", homed" } else { "" },
             );
@@ -442,19 +581,37 @@ fn cmd_trim(
         bail!("give --start, --end, or both");
     }
     let preset = store.load(name)?;
+    if preset.uses_chain() {
+        bail!("{name:?} is a chain, so it doesn't play a recording of its own; trim its parts instead");
+    }
+    if preset.uses_script() {
+        bail!("{name:?} plays math steps rather than its recording, so there's nothing to trim; edit the steps instead");
+    }
     let recording = store.load_recording(name, &preset)?;
     let start_us = start.map_or(Ok(0), |s| parse_us(&s)).context("--start")?;
     let end_us = end.map(|s| parse_us(&s)).transpose().context("--end")?;
     if end_us.is_some_and(|e| e <= start_us) {
         bail!("--end must be after --start");
     }
-    let trimmed = recording.trim(start_us, end_us);
-    if trimmed.events.is_empty() {
-        bail!("that range has no events, so the recording was left unchanged");
+    let duration = recording.duration_us();
+    let kept = start_us..end_us.map_or(duration, |end| end.min(duration));
+    let join = Join::for_trim(&recording, preset.mouse_mode, preset.speed);
+    let edit =
+        timeops::trim(&recording, &kept, join).context("the recording was left unchanged")?;
+    let trimmed = edit.recording;
+    if trimmed == recording {
+        println!("nothing to trim: that's the whole recording, so it and its backup were left as they were");
+        return Ok(());
     }
     let path = store.recording_path(name, &preset)?;
     std::fs::copy(&path, path.with_extension("jsonl.bak"))?;
     store.save_recording(name, &preset, &trimmed)?;
+    if edit.map.lead() > 0 {
+        println!(
+            "it now begins with {:.3}s of travel from the corner to where it starts",
+            edit.map.lead() as f64 / 1e6
+        );
+    }
     println!(
         "trimmed from {:.3}s to {:.3}s; the previous version is saved as {}",
         recording.duration_us() as f64 / 1e6,
@@ -514,8 +671,19 @@ fn run_daemon(store: PresetStore, active_preset: Option<String>) -> Result<()> {
     for line in &scheduled {
         println!("scheduled: {line}");
     }
-    if scheduled.is_empty() && controller.active_preset.is_none() {
-        bail!("nothing to do: no preset has a [schedule] and no --preset was given");
+    let hub_on = follow_backend::HUB_SUPPORTED
+        && controller
+            .store()
+            .hub()
+            .is_ok_and(|(h, _)| h.on && !h.mappings.is_empty());
+    if hub_on {
+        controller.enable_hub();
+        println!("hub on");
+    }
+    if scheduled.is_empty() && controller.active_preset.is_none() && !hub_on {
+        bail!(
+            "nothing to do: no preset has a [schedule], the hub is off and no --preset was given"
+        );
     }
     println!(
         "daemon running. Panic stop: {}. Restart the daemon to pick up changed schedules.",
@@ -547,13 +715,12 @@ fn cmd_doctor() -> bool {
     ok
 }
 
-fn run() -> Result<bool> {
-    let cli = Cli::parse();
+fn run(command: Command) -> Result<bool> {
     follow_backend::init();
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst))
         .context("installing the Ctrl-C handler")?;
     let store = follow_app::default_store()?;
-    match cli.command {
+    match command {
         Command::Doctor => return Ok(cmd_doctor()),
         Command::Record { preset, mouse } => cmd_record(&store, &preset, mouse)?,
         Command::Play {
@@ -619,6 +786,8 @@ fn run() -> Result<bool> {
                 recording.duration_us() as f64 / 1e6
             );
         }
+        Command::Templates { .. } => unreachable!("handled in main"),
+        Command::Hub { command } => return cmd_hub(&store, command),
         Command::Daemon {
             preset,
             install,
@@ -645,7 +814,13 @@ fn run() -> Result<bool> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    // These send and capture nothing, and have exit codes of their own. Without
+    // the Ctrl-C handler, Ctrl-C also stops one that's waiting on stdin.
+    if let Command::Templates { command } = cli.command {
+        return templates::run(command);
+    }
+    match run(cli.command) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {

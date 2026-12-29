@@ -10,6 +10,10 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){int x=(short)LOWOR
  case WM_RBUTTONDOWN:clear(h);return 0;
  case WM_MOUSEMOVE:if(down){MoveToEx(mem,lx,ly,0);LineTo(mem,x,y);lx=x;ly=y;RECT r={0,0,780,620};InvalidateRect(h,&r,0);fprintf(logf,"draw %d %d\n",x,y);fflush(logf);}return 0;
  case WM_PAINT:{PAINTSTRUCT p;HDC d=BeginPaint(h,&p);BitBlt(d,0,0,780,620,mem,0,0,SRCCOPY);EndPaint(h,&p);return 0;}
+ case WM_KEYDOWN:case WM_SYSKEYDOWN:fprintf(logf,"key down %u\n",(unsigned)w);fflush(logf);break;
+ case WM_KEYUP:case WM_SYSKEYUP:fprintf(logf,"key up %u\n",(unsigned)w);fflush(logf);break;
+ case WM_XBUTTONDOWN:fprintf(logf,"xbutton down %u\n",(unsigned)HIWORD(w));fflush(logf);return TRUE;
+ case WM_MBUTTONDOWN:fprintf(logf,"middle down\n");fflush(logf);return 0;
  case WM_DESTROY:PostQuitMessage(0);return 0;}
  return DefWindowProcA(h,m,w,l);}
 int WINAPI WinMain(HINSTANCE i,HINSTANCE p,LPSTR c,int n){logf=fopen("C:\\canvas.log","w");WNDCLASSA k={0};k.lpfnWndProc=proc;k.hInstance=i;k.lpszClassName="canvas";k.hCursor=LoadCursor(0,IDC_CROSS);RegisterClassA(&k);

@@ -1,0 +1,10 @@
+format = 1
+description = "Ten left clicks, 200 ms apart"
+
+[[steps]]
+action = "repeat"
+count = 10
+steps = [
+  { action = "tap", buttons = ["left"], hold = "30ms" },
+  { action = "wait", duration = "200ms" },
+]

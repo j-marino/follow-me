@@ -1,5 +1,4 @@
-//! Decides when presets run. Kept free of clocks and OS calls: the daemon
-//! passes in the time and lock state, so behaviour is identical on every OS.
+//! Decides when presets run. The caller passes in the time and lock state.
 
 use crate::preset::{OnLocked, OnMissed, ScheduleConfig};
 use anyhow::{anyhow, Result};
@@ -38,9 +37,8 @@ pub struct Scheduler<Tz: TimeZone> {
 }
 
 impl<Tz: TimeZone> Scheduler<Tz> {
-    /// `since` is the last time the schedule was checked. Occurrences after it
-    /// are still due, which is how runs missed while the daemon was down are
-    /// noticed.
+    /// `since` is the last time the schedule was checked: occurrences after it
+    /// are still due.
     pub fn new(items: Vec<(String, ScheduleConfig)>, since: DateTime<Tz>) -> Result<Self> {
         let mut entries = Vec::new();
         for (preset, config) in items {
@@ -69,9 +67,7 @@ impl<Tz: TimeZone> Scheduler<Tz> {
             .collect()
     }
 
-    /// Advances to `now` and returns what happened to each preset that was due.
-    /// `locked` is only called when something is due, as checking can be slow.
-    /// At most one preset runs per tick, and never while `busy`.
+    /// What happened to each preset that was due by `now`.
     pub fn tick(
         &mut self,
         now: &DateTime<Tz>,
@@ -80,14 +76,10 @@ impl<Tz: TimeZone> Scheduler<Tz> {
     ) -> Vec<(String, Decision)> {
         let mut out = Vec::new();
         let mut locked_state = None;
-        let mut is_locked =
-            |locked: &mut dyn FnMut() -> bool| *locked_state.get_or_insert_with(locked);
 
         for entry in &mut self.entries {
             let mut due = entry.waiting;
             let mut missed = false;
-            // Several occurrences may have passed, e.g. after a long sleep;
-            // they collapse into one decision.
             while let Some(next) = entry.next.clone().filter(|n| n <= now) {
                 let late = now.clone().signed_duration_since(next.clone())
                     > Duration::seconds(MISSED_AFTER_SECS);
@@ -102,14 +94,13 @@ impl<Tz: TimeZone> Scheduler<Tz> {
                 out.push((entry.preset.clone(), Decision::SkippedMissed));
                 continue;
             }
-            let decision = if is_locked(&mut locked) {
+            let decision = if *locked_state.get_or_insert_with(&mut locked) {
                 match entry.config.on_locked {
                     OnLocked::Skip => {
                         entry.waiting = false;
                         Decision::SkippedLocked
                     }
                     OnLocked::Wait => {
-                        // Only report the transition into waiting.
                         let already = entry.waiting;
                         entry.waiting = true;
                         if already {
@@ -296,5 +287,15 @@ mod tests {
             false
         });
         assert_eq!(calls, 0);
+        let both = (
+            "p".to_string(),
+            cfg("0 9 * * *", OnMissed::Skip, OnLocked::Skip),
+        );
+        let mut s = Scheduler::new(vec![both.clone(), both], at(8, 0, 0)).unwrap();
+        s.tick(&at(9, 0, 0), false, || {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 1, "checked once a tick, however many are due");
     }
 }

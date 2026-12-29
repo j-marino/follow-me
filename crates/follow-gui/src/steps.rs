@@ -3,7 +3,7 @@
 use eframe::egui;
 use follow_core::event::MouseButton;
 use follow_core::keys::{Key, KEYS};
-use follow_core::math::{compile, Step};
+use follow_core::math::Step;
 
 const BUTTONS: [(MouseButton, &str); 5] = [
     (MouseButton::Left, "Left"),
@@ -18,7 +18,7 @@ const KINDS: [&str; 11] = [
     "Repeat",
 ];
 
-fn kind(step: &Step) -> &'static str {
+pub(crate) fn kind(step: &Step) -> &'static str {
     match step {
         Step::Wait { .. } => "Wait",
         Step::Hold { .. } => "Hold",
@@ -35,7 +35,7 @@ fn kind(step: &Step) -> &'static str {
 }
 
 fn key(name: &str) -> Key {
-    Key::from_name(name).expect("template keys are in the key table")
+    Key::from_name(name).expect("new steps' keys are in the key table")
 }
 
 pub fn new_step(kind: &str) -> Step {
@@ -87,216 +87,6 @@ pub fn new_step(kind: &str) -> Step {
             duration: "1s".into(),
         },
     }
-}
-
-/// A named, ready-made script.
-type Template = (&'static str, Vec<Step>);
-
-/// How fast shapes are drawn, in mouse counts per second. At 125 updates a second
-/// this stays under 6 counts per update, where Windows' pointer acceleration can
-/// start to bend the path.
-const DRAW_SPEED: f64 = 300.0;
-
-/// A straight stroke at the drawing speed.
-fn stroke(dx: f64, dy: f64) -> Step {
-    Step::Line {
-        dx,
-        dy,
-        duration: format!("{}ms", (dx.hypot(dy) / DRAW_SPEED * 1000.0).ceil()),
-    }
-}
-
-/// A curved stroke, with its control points relative to where it starts.
-fn bend(to: (f64, f64), c1: (f64, f64), c2: (f64, f64), ms: u32) -> Step {
-    Step::Curve {
-        dx: to.0,
-        dy: to.1,
-        c1x: c1.0,
-        c1y: c1.1,
-        c2x: c2.0,
-        c2y: c2.1,
-        duration: format!("{ms}ms"),
-    }
-}
-
-/// Holds the left button while following `path`, so it draws in a paint program.
-fn drawn(path: Vec<Step>) -> Vec<Step> {
-    let end = compile(&path, None)
-        .ok()
-        .and_then(|r| r.events.last().map(|e| e.t))
-        .expect("template paths are valid");
-    vec![Step::Together {
-        steps: vec![
-            Step::Hold {
-                keys: vec![],
-                buttons: vec![MouseButton::Left],
-                duration: format!("{}ms", end / 1000),
-            },
-            // A repeat, because the steps of a Together all start at once.
-            Step::Repeat {
-                count: 1,
-                steps: path,
-            },
-        ],
-    }]
-}
-
-/// Strokes through whole-number points and back to the first. Each stroke's
-/// length is whole, so the shape closes exactly.
-fn closed(points: &[(f64, f64)]) -> Vec<Step> {
-    let next = points.iter().cycle().skip(1);
-    let path = points
-        .iter()
-        .zip(next)
-        .map(|(a, b)| stroke(b.0 - a.0, b.1 - a.1))
-        .collect();
-    drawn(path)
-}
-
-/// A regular polygon or star with its first point at the top, visiting every
-/// `skip`th corner: 1 is the outline, and 2 of 5 corners is a five-pointed star.
-fn regular(corners: u32, skip: u32, radius: f64) -> Vec<Step> {
-    let at = |i: u32| {
-        let a = f64::from(i * skip) / f64::from(corners) * std::f64::consts::TAU;
-        (
-            (radius * a.sin()).round(),
-            (radius * (1.0 - a.cos())).round(),
-        )
-    };
-    closed(&(0..corners).map(at).collect::<Vec<_>>())
-}
-
-/// Shapes, drawn from wherever the pointer is.
-fn shapes() -> Vec<Template> {
-    vec![
-        (
-            "Circle",
-            drawn(vec![Step::Circle {
-                radius: 120.0,
-                turns: 1.0,
-                start_degrees: 0.0,
-                clockwise: true,
-                duration: "3s".into(),
-            }]),
-        ),
-        (
-            "Square",
-            closed(&[(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]),
-        ),
-        (
-            "Rectangle",
-            closed(&[(0.0, 0.0), (320.0, 0.0), (320.0, 180.0), (0.0, 180.0)]),
-        ),
-        ("Triangle", regular(3, 1, 140.0)),
-        (
-            "Diamond",
-            closed(&[(0.0, 0.0), (120.0, 150.0), (0.0, 300.0), (-120.0, 150.0)]),
-        ),
-        ("Pentagon", regular(5, 1, 130.0)),
-        ("Hexagon", regular(6, 1, 130.0)),
-        ("Star", regular(5, 2, 150.0)),
-        (
-            "Heart",
-            drawn(vec![
-                bend((0.0, 220.0), (190.0, -120.0), (150.0, 120.0), 2000),
-                bend((0.0, -220.0), (-150.0, -100.0), (-190.0, -340.0), 2000),
-            ]),
-        ),
-        (
-            "Figure of eight",
-            drawn(vec![
-                Step::Circle {
-                    radius: 80.0,
-                    turns: 1.0,
-                    start_degrees: 90.0,
-                    clockwise: false,
-                    duration: "2s".into(),
-                },
-                Step::Circle {
-                    radius: 80.0,
-                    turns: 1.0,
-                    start_degrees: -90.0,
-                    clockwise: true,
-                    duration: "2s".into(),
-                },
-            ]),
-        ),
-        (
-            "Wave",
-            drawn(
-                [-1.0, 1.0, -1.0, 1.0]
-                    .map(|up: f64| bend((100.0, 0.0), (35.0, 90.0 * up), (65.0, 90.0 * up), 500))
-                    .to_vec(),
-            ),
-        ),
-        (
-            "Zigzag",
-            drawn(
-                [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0]
-                    .map(|up: f64| stroke(60.0, 80.0 * up))
-                    .to_vec(),
-            ),
-        ),
-    ]
-}
-
-/// Everyday actions: keys, clicks and scrolling.
-fn actions() -> Vec<Template> {
-    let tap = |keys: &[&str]| Step::Tap {
-        keys: keys.iter().map(|k| key(k)).collect(),
-        buttons: vec![],
-        hold: "50ms".into(),
-    };
-    let click = || Step::Tap {
-        keys: vec![],
-        buttons: vec![MouseButton::Left],
-        hold: "30ms".into(),
-    };
-    let wait = |d: &str| Step::Wait { duration: d.into() };
-    let scroll = |dy| Step::Repeat {
-        count: 10,
-        steps: vec![Step::Scroll { dx: 0, dy }, wait("100ms")],
-    };
-    vec![
-        (
-            "Click 10 times",
-            vec![Step::Repeat {
-                count: 10,
-                steps: vec![click(), wait("200ms")],
-            }],
-        ),
-        ("Double-click", vec![click(), wait("60ms"), click()]),
-        (
-            "Scroll down, then back up",
-            vec![scroll(-1), wait("500ms"), scroll(1)],
-        ),
-        (
-            "Open and close a browser tab",
-            vec![
-                tap(&["ControlLeft", "KeyT"]),
-                wait("500ms"),
-                tap(&["ControlLeft", "KeyW"]),
-                wait("500ms"),
-            ],
-        ),
-        (
-            "Switch to the last window",
-            vec![tap(&["AltLeft", "Tab"]), wait("500ms")],
-        ),
-        (
-            "Select all and copy",
-            vec![
-                tap(&["ControlLeft", "KeyA"]),
-                wait("100ms"),
-                tap(&["ControlLeft", "KeyC"]),
-            ],
-        ),
-    ]
-}
-
-/// Ready-made scripts, each a working starting point, in groups for the menu.
-pub fn templates() -> Vec<(&'static str, Vec<Template>)> {
-    vec![("Shapes", shapes()), ("Actions", actions())]
 }
 
 fn keys_and_buttons(
@@ -356,9 +146,52 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut f64) {
     ui.add(egui::DragValue::new(value).speed(1.0).max_decimals(2));
 }
 
+pub(crate) enum RowChange {
+    Remove(usize),
+    Swap(usize, usize),
+}
+
+impl RowChange {
+    pub(crate) fn apply<T>(self, list: &mut Vec<T>) {
+        match self {
+            RowChange::Remove(i) => {
+                list.remove(i);
+            }
+            RowChange::Swap(a, b) => list.swap(a, b),
+        }
+    }
+}
+
+/// Remove, Down and Up, at the right of row `i` of `count`.
+pub(crate) fn row_buttons(
+    ui: &mut egui::Ui,
+    i: usize,
+    count: usize,
+    remove_tip: &str,
+) -> Option<RowChange> {
+    let mut change = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.small_button("×").on_hover_text(remove_tip).clicked() {
+            change = Some(RowChange::Remove(i));
+        }
+        if ui
+            .add_enabled(i + 1 < count, egui::Button::new("Down").small())
+            .clicked()
+        {
+            change = Some(RowChange::Swap(i, i + 1));
+        }
+        if ui
+            .add_enabled(i > 0, egui::Button::new("Up").small())
+            .clicked()
+        {
+            change = Some(RowChange::Swap(i - 1, i));
+        }
+    });
+    change
+}
+
 pub fn steps_ui(ui: &mut egui::Ui, steps: &mut Vec<Step>, id: egui::Id) {
-    let mut remove = None;
-    let mut swap = None;
+    let mut change = None;
     let count = steps.len();
     for (i, step) in steps.iter_mut().enumerate() {
         let id = id.with(i);
@@ -375,23 +208,9 @@ pub fn steps_ui(ui: &mut egui::Ui, steps: &mut Vec<Step>, id: egui::Id) {
                             }
                         }
                     });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Delete step").clicked() {
-                        remove = Some(i);
-                    }
-                    if ui
-                        .add_enabled(i + 1 < count, egui::Button::new("Down").small())
-                        .clicked()
-                    {
-                        swap = Some((i, i + 1));
-                    }
-                    if ui
-                        .add_enabled(i > 0, egui::Button::new("Up").small())
-                        .clicked()
-                    {
-                        swap = Some((i - 1, i));
-                    }
-                });
+                if let Some(c) = row_buttons(ui, i, count, "Delete step") {
+                    change = Some(c);
+                }
             });
             // On its own line, so long steps wrap instead of overflowing.
             ui.horizontal_wrapped(|ui| fields(ui, step));
@@ -406,11 +225,8 @@ pub fn steps_ui(ui: &mut egui::Ui, steps: &mut Vec<Step>, id: egui::Id) {
             }
         });
     }
-    if let Some(i) = remove {
-        steps.remove(i);
-    }
-    if let Some((a, b)) = swap {
-        steps.swap(a, b);
+    if let Some(change) = change {
+        change.apply(steps);
     }
     ui.menu_button("Add step", |ui| {
         for k in KINDS {
@@ -494,66 +310,228 @@ fn fields(ui: &mut egui::Ui, step: &mut Step) {
 }
 
 #[cfg(test)]
+// Tests set up files directly; only saves need to be atomic.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use follow_core::event::InputEvent;
-    use follow_core::math::compile_with;
+    use follow_core::math::{compile, compile_with};
+    use follow_core::templates::TemplateStore;
+    use follow_core::templates::STARTERS;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn every_new_step_and_template_is_valid_where_it_should_be() {
+    fn every_new_step_is_valid_where_it_should_be() {
         for k in KINDS {
             let step = new_step(k);
             assert_eq!(kind(&step), k);
             let result = if k == "Move to" {
                 compile_with(&[step], None, true)
             } else {
-                compile(&[step], Some(6.667))
+                compile(&[step], Some(crate::templates_view::SUGGESTED_UNITS))
             };
             assert!(result.is_ok(), "{k}");
         }
-        for (_, group) in templates() {
-            for (name, steps) in group {
-                assert!(compile(&steps, None).is_ok(), "{name}");
-            }
+    }
+
+    /// The menu on a screen of its own, with a store of its own.
+    struct Rig {
+        ctx: egui::Context,
+        root: PathBuf,
+        /// What was chosen, as "unchanged id", "other id" or "save".
+        picks: Vec<String>,
+        texts: Vec<(String, egui::Rect)>,
+        time: f64,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
-    /// Where each shape's strokes go, and how far the button stays down.
-    fn trace(steps: &[Step]) -> (i64, i64, i32, bool) {
-        let (mut x, mut y, mut fastest, mut held, mut drew_unheld) = (0, 0, 0, false, false);
-        for e in compile(steps, None).unwrap().events {
-            match e.event {
-                InputEvent::MoveRel { dx, dy } if dx != 0 || dy != 0 => {
-                    x += i64::from(dx);
-                    y += i64::from(dy);
-                    fastest = fastest.max(dx.abs()).max(dy.abs());
-                    drew_unheld |= !held;
-                }
-                InputEvent::Button { down, .. } => held = down,
-                _ => {}
+    fn rig() -> Rig {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("follow-me-menu-test-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut rig = Rig {
+            ctx: egui::Context::default(),
+            root,
+            picks: Vec::new(),
+            texts: Vec::new(),
+            time: 0.0,
+        };
+        rig.frame(Vec::new());
+        rig
+    }
+
+    impl Rig {
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let root = self.root.clone();
+            let mut pick = None;
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pick = crate::templates_view::template_menu(ui, &root, true)
+                });
+            });
+            if let Some(pick) = pick {
+                use crate::templates_view::Pick;
+                self.picks.push(match pick {
+                    Pick::Unchanged(id) => format!("unchanged {id}"),
+                    Pick::Other(id) => format!("other {id}"),
+                    Pick::SaveSteps => "save".into(),
+                    Pick::Manage => "manage".into(),
+                });
+            }
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(shown, _)| shown == text)
+        }
+
+        fn click(&mut self, text: &str) {
+            let found = self.texts.iter().find(|(shown, _)| shown == text);
+            let Some(at) = found.map(|(_, rect)| rect.center()) else {
+                panic!("{text} isn't shown, only {:?}", self.texts);
+            };
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![press(true)]);
+            self.frame(vec![press(false)]);
+            for _ in 0..3 {
+                self.frame(Vec::new());
             }
         }
-        (x, y, fastest, drew_unheld || held)
+
+        fn file(&self, id: &str) -> PathBuf {
+            self.root.join("templates").join(format!("{id}.toml"))
+        }
+
+        fn install(&self) {
+            TemplateStore::new(&self.root).install_starters().unwrap();
+        }
+    }
+
+    fn star() -> Vec<Step> {
+        let (id, text) = STARTERS
+            .iter()
+            .find(|(id, _)| *id == "shapes/star")
+            .unwrap();
+        follow_core::templates::parse(id, text.as_bytes())
+            .unwrap()
+            .steps
     }
 
     #[test]
-    fn shapes_draw_throughout_at_a_safe_speed() {
-        for (name, steps) in shapes() {
-            let (_, _, fastest, button_wrong) = trace(&steps);
-            assert!(fastest < 6, "{name} moves {fastest} counts in one update");
-            assert!(!button_wrong, "{name} must hold the button the whole way");
-        }
+    fn one_click_still_adds_a_template_that_came_with_follow_me() {
+        let mut rig = rig();
+        rig.click("Add from template");
+        assert!(rig.shows("Shapes") && rig.shows("Actions"));
+        rig.click("Shapes");
+        assert!(rig.shows("Figure of eight"));
+        rig.click("Star");
+        assert_eq!(rig.picks, ["unchanged shapes/star"]);
+        let store = TemplateStore::new(&rig.root);
+        assert_eq!(
+            store.unchanged_starter("shapes/star").unwrap().steps,
+            star()
+        );
+        assert!(!rig.shows("Shapes"), "and the menu closes");
     }
 
     #[test]
-    fn closed_shapes_end_where_they_began() {
-        for (name, steps) in shapes() {
-            let (x, y, ..) = trace(&steps);
-            if name == "Wave" || name == "Zigzag" {
-                assert_eq!(y, 0, "{name}");
-            } else {
-                assert_eq!((x, y), (0, 0), "{name}");
-            }
+    fn the_menu_isnt_read_until_its_opened() {
+        let mut rig = rig();
+        for _ in 0..5 {
+            rig.frame(Vec::new());
         }
+        assert!(!rig.root.exists());
+    }
+
+    #[test]
+    fn changed_and_dropped_in_templates_show_and_are_looked_at_first() {
+        let mut rig = rig();
+        rig.install();
+        std::fs::remove_file(rig.file("shapes/star")).unwrap();
+        let wave = std::fs::read_to_string(rig.file("shapes/wave")).unwrap();
+        std::fs::write(rig.file("shapes/wave"), format!("{wave}# changed\n")).unwrap();
+        std::fs::write(rig.file("shapes/mine"), &wave).unwrap();
+        std::fs::create_dir_all(rig.root.join("templates/my_game/empty")).unwrap();
+        std::fs::write(rig.file("shapes/broken"), "format = 1\n").unwrap();
+        rig.click("Add from template");
+        rig.click("Shapes");
+        assert!(rig.shows("Circle") && rig.shows("Wave") && rig.shows("Mine"));
+        assert!(rig.shows("Broken"), "greyed, not hidden");
+        assert!(!rig.shows("Star"));
+        rig.click("Wave");
+        assert_eq!(rig.picks, ["other shapes/wave"]);
+        rig.click("Add from template");
+        rig.click("Shapes");
+        rig.click("Broken");
+        assert_eq!(rig.picks.len(), 1, "a broken one can't be chosen");
+        if !rig.shows("My_game") {
+            rig.click("Add from template");
+        }
+        rig.click("My_game");
+        rig.click("Empty");
+        assert!(rig.shows("Empty"));
+    }
+
+    #[test]
+    fn deleting_every_template_leaves_an_empty_menu() {
+        let mut rig = rig();
+        rig.install();
+        for (id, _) in STARTERS {
+            std::fs::remove_file(rig.file(id)).unwrap();
+        }
+        rig.click("Add from template");
+        // Their folders are still there, and say so.
+        rig.click("Shapes");
+        assert!(rig.shows("Empty") && !rig.shows("Circle"));
+    }
+
+    #[test]
+    fn one_changed_while_the_menu_is_open_isnt_added() {
+        let mut rig = rig();
+        rig.click("Add from template");
+        rig.click("Shapes");
+        std::fs::write(rig.file("shapes/star"), "format = 1\n").unwrap();
+        rig.frame(Vec::new());
+        assert!(rig.shows("Star"), "the open menu isn't read each frame");
+        rig.click("Star");
+        // The app checks it again, and previews it as it's no longer the same.
+        assert_eq!(rig.picks, ["unchanged shapes/star"]);
+        assert!(TemplateStore::new(&rig.root)
+            .unchanged_starter("shapes/star")
+            .is_none());
     }
 }

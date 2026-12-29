@@ -1,0 +1,16 @@
+format = 1
+description = "Ctrl+A, then Ctrl+C, which replaces what's on the clipboard"
+
+[[steps]]
+action = "tap"
+keys = ["ControlLeft", "KeyA"]
+hold = "50ms"
+
+[[steps]]
+action = "wait"
+duration = "100ms"
+
+[[steps]]
+action = "tap"
+keys = ["ControlLeft", "KeyC"]
+hold = "50ms"

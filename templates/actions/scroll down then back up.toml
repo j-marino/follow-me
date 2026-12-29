@@ -1,0 +1,22 @@
+format = 1
+description = "Ten notches down, a pause, then ten back up"
+
+[[steps]]
+action = "repeat"
+count = 10
+steps = [
+  { action = "scroll", dy = -1 },
+  { action = "wait", duration = "100ms" },
+]
+
+[[steps]]
+action = "wait"
+duration = "500ms"
+
+[[steps]]
+action = "repeat"
+count = 10
+steps = [
+  { action = "scroll", dy = 1 },
+  { action = "wait", duration = "100ms" },
+]

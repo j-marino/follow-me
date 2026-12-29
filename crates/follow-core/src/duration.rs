@@ -2,7 +2,13 @@
 
 use anyhow::{bail, Result};
 
+/// A file is parsed again at each repeat, so a huge duration would take for ever.
+const MAX_LEN: usize = 64;
+
 pub fn parse_us(text: &str) -> Result<u64> {
+    if text.len() > MAX_LEN {
+        bail!("that duration has too many characters; write it like \"1h30m\"");
+    }
     let s = text.trim();
     if s.is_empty() {
         bail!("empty duration");
@@ -53,5 +59,11 @@ mod tests {
         for bad in ["", "5", "h", "5x", "-1s", "99999999999999999h"] {
             assert!(parse_us(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn padding_cant_make_one_slow_to_read() {
+        let padded = format!("{}1ms", " ".repeat(300_000));
+        assert!(parse_us(&padded).is_err());
     }
 }

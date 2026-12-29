@@ -29,10 +29,17 @@ impl<W: Write> Recorder<W> {
         }
     }
 
-    /// Records an event, dropping what must not be replayed: hotkeys, OS key
-    /// auto-repeat, and releases of keys that were already down when recording
-    /// started (such as the tail of the start hotkey).
+    /// Drops hotkeys, auto-repeat, and releases of what was already down when
+    /// recording started.
     pub fn feed(&mut self, captured: &CapturedEvent) -> Result<()> {
+        match self.accept(captured) {
+            Some(event) => self.write(&event),
+            None => Ok(()),
+        }
+    }
+
+    /// The first half of [`Self::feed`], for holding events back.
+    pub fn accept(&mut self, captured: &CapturedEvent) -> Option<TimedEvent> {
         let keep = match captured.event {
             InputEvent::Key { key, .. } if self.hotkeys.contains(key) => false,
             InputEvent::Key { key, down: true } => self.keys.insert(key),
@@ -44,14 +51,16 @@ impl<W: Write> Recorder<W> {
             } => self.buttons.remove(&button),
             _ => true,
         };
-        if keep {
-            let t = captured.at_us.saturating_sub(self.start_us);
-            self.writer.write(&TimedEvent {
-                t,
-                event: captured.event,
-            })?;
-            self.count += 1;
-        }
+        keep.then(|| TimedEvent {
+            t: captured.at_us.saturating_sub(self.start_us),
+            event: captured.event,
+        })
+    }
+
+    /// The second half of [`Self::feed`].
+    pub fn write(&mut self, event: &TimedEvent) -> Result<()> {
+        self.writer.write(event)?;
+        self.count += 1;
         Ok(())
     }
 }
@@ -66,13 +75,23 @@ mod tests {
     }
 
     #[test]
-    fn filters_hotkeys_autorepeat_and_orphan_releases() {
-        let hotkeys = Hotkeys {
-            record: k("F9"),
-            play_pause: k("F10"),
-            panic: k("F12"),
-            overlay: k("F8"),
+    fn a_button_already_down_when_recording_starts_isnt_released_in_it() {
+        let mut buf = Vec::new();
+        let writer = RecordingWriter::new(&mut buf, &Header::new(false)).unwrap();
+        let mut rec = Recorder::new(writer, 0, Hotkeys::default());
+        let left = |down| InputEvent::Button {
+            button: MouseButton::Left,
+            down,
         };
+        for (at_us, event) in [(1, left(false)), (2, left(true)), (3, left(false))] {
+            rec.feed(&CapturedEvent::new(at_us, event)).unwrap();
+        }
+        assert_eq!(rec.count, 2);
+    }
+
+    #[test]
+    fn filters_hotkeys_autorepeat_and_orphan_releases() {
+        let hotkeys = Hotkeys::default();
         let mut buf = Vec::new();
         {
             let writer = RecordingWriter::new(&mut buf, &Header::new(false)).unwrap();
@@ -86,11 +105,8 @@ mod tests {
                 (1400, k("F9"), true),
             ];
             for (at_us, key, down) in stream {
-                rec.feed(&CapturedEvent {
-                    at_us,
-                    event: InputEvent::Key { key, down },
-                })
-                .unwrap();
+                rec.feed(&CapturedEvent::new(at_us, InputEvent::Key { key, down }))
+                    .unwrap();
             }
             assert_eq!(rec.count, 2);
         }

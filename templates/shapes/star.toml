@@ -1,0 +1,15 @@
+format = 1
+description = "A five-pointed star, drawn in five lines from its top point, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "4756ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 88, dy = 271, duration = "950ms" },
+    { action = "line", dx = -231, dy = -167, duration = "951ms" },
+    { action = "line", dx = 286, dy = 0, duration = "954ms" },
+    { action = "line", dx = -231, dy = 167, duration = "951ms" },
+    { action = "line", dx = 88, dy = -271, duration = "950ms" },
+  ] },
+]

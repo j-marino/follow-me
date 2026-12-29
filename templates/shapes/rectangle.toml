@@ -1,0 +1,14 @@
+format = 1
+description = "A rectangle 320 by 180, drawn from its top-left corner, holding the left button"
+
+[[steps]]
+action = "together"
+steps = [
+  { action = "hold", buttons = ["left"], duration = "3334ms" },
+  { action = "repeat", count = 1, steps = [
+    { action = "line", dx = 320, dy = 0, duration = "1067ms" },
+    { action = "line", dx = 0, dy = 180, duration = "600ms" },
+    { action = "line", dx = -320, dy = 0, duration = "1067ms" },
+    { action = "line", dx = 0, dy = -180, duration = "600ms" },
+  ] },
+]

@@ -10,7 +10,6 @@ pub const RED: Color32 = Color32::from_rgb(226, 75, 74);
 pub const AMBER: Color32 = Color32::from_rgb(224, 160, 50);
 pub const GREEN: Color32 = Color32::from_rgb(70, 180, 105);
 
-/// Uses the system's own interface font, where it can be found.
 pub fn load_fonts(ctx: &egui::Context) {
     let candidates = [
         "C:\\Windows\\Fonts\\segoeui.ttf",
@@ -31,6 +30,20 @@ pub fn load_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+pub fn surface(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(30, 31, 34)
+    } else {
+        Color32::from_rgb(248, 248, 250)
+    }
+}
+
+/// A panel that paints its own background, for windows other than the main one.
+pub fn filled_panel(ctx: &egui::Context) -> egui::Frame {
+    let style = ctx.style();
+    egui::Frame::central_panel(&style).fill(surface(style.visuals.dark_mode))
+}
+
 pub fn apply(ctx: &egui::Context, theme: Theme) {
     ctx.set_theme(match theme {
         Theme::System => egui::ThemePreference::System,
@@ -43,12 +56,10 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     ] {
         let dark = which == egui::Theme::Dark;
         let radius = CornerRadius::same(6);
-        let surface = if dark {
-            Color32::from_rgb(30, 31, 34)
-        } else {
-            Color32::from_rgb(248, 248, 250)
-        };
-        visuals.panel_fill = surface;
+        // The main window is cleared to the surface colour, so panels needn't
+        // paint it again. With no GPU, filling the window was most of each frame.
+        // Other windows are cleared to transparent, so their panels must fill.
+        visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = if dark {
             Color32::from_rgb(38, 39, 43)
         } else {
@@ -131,13 +142,14 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     });
 }
 
-/// The editor's tools, and a few commands, as small drawings.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Select,
+    Box,
     Pen,
     Line,
     Eraser,
+    ErasePath,
     Press,
 }
 
@@ -169,13 +181,29 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, colour: Color
             painter.circle_filled(p(-0.6, 0.6), 2.6, colour);
             painter.circle_filled(p(0.6, -0.6), 2.6, colour);
         }
-        Icon::Eraser => {
+        Icon::Box => {
+            let corners = [p(-0.7, -0.7), p(0.7, -0.7), p(0.7, 0.7), p(-0.7, 0.7)];
+            for i in 0..4 {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                for k in 0..3 {
+                    let (f, t) = (k as f32 / 3.0, (k as f32 + 0.55) / 3.0);
+                    painter.line_segment([a + (b - a) * f, a + (b - a) * t], stroke);
+                }
+            }
+        }
+        Icon::Eraser | Icon::ErasePath => {
             painter.add(egui::Shape::convex_polygon(
                 vec![p(-0.7, 0.2), p(0.0, -0.6), p(0.7, 0.0), p(0.0, 0.75)],
                 Color32::TRANSPARENT,
                 stroke,
             ));
-            painter.line_segment([p(-0.35, -0.2), p(0.35, 0.4)], stroke);
+            if icon == Icon::Eraser {
+                painter.line_segment([p(-0.35, -0.2), p(0.35, 0.4)], stroke);
+            } else {
+                // A cross: it takes the path away altogether.
+                painter.line_segment([p(0.35, -0.75), p(0.85, -0.25)], stroke);
+                painter.line_segment([p(0.85, -0.75), p(0.35, -0.25)], stroke);
+            }
         }
         Icon::Press => {
             painter.circle_filled(c, s * 0.32, colour);
